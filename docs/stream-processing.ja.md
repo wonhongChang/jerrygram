@@ -2,7 +2,7 @@
 
 Language: [English](stream-processing.md) | [한국어](stream-processing.ko.md) | 日本語
 
-Jerrygram には .NET backend 内の軽量 stream processor が追加されています。この processor は Kafka `search-events` を background で consume し、Redis read model にほぼリアルタイムの人気/トレンド検索語を蓄積します。
+.NET バックエンドは専用のコンシューマーグループで Kafka の `search-events` を読み取り、人気検索語と急上昇検索語の集計に使う検索回数を Redis に記録します。Redis の結果が空の場合や読み取りに失敗した場合は、`PopularSearchService` が Elasticsearch で集計します。
 
 ## フロー
 
@@ -12,38 +12,54 @@ sequenceDiagram
     participant Api as .NET API
     participant Kafka as Kafka search-events
     participant Processor as SearchTrendStreamProcessor
-    participant Redis as Redis sorted sets
+    participant Redis as Redis buckets
     participant ES as Elasticsearch fallback
 
     Web->>Api: GET /api/search?query=kafka
     Api->>Kafka: publish SearchEvent
     Processor->>Kafka: consume SearchEvent
-    Processor->>Redis: increment hourly search bucket
+    Processor->>Redis: increment term total and timestamp count
     Web->>Api: GET /api/search/popular
-    Api->>Redis: read rolling popular/trending terms
-    Api->>ES: fallback aggregation if Redis is empty
+    opt Popular result cache miss
+        Api->>Redis: read rolling window
+        opt Empty result or Redis read failure
+            Api->>ES: page through search term counts
+        end
+    end
     Api-->>Web: ranked search terms
 ```
 
-## 目的
+## 移動する集計期間と順位
 
-従来の Kafka 経路は event を Elasticsearch に保存し、人気検索語を Elasticsearch aggregation で計算していました。これは有用ですが、query-time の batch-style calculation に近いものです。Stream processor は real-time read model を追加します。
+キャッシュから結果を返す場合を除き、リクエストごとに UTC の終了時刻をミリ秒単位で一度だけ決め、Redis と Elasticsearch で共有します。イベントの発生時刻を基準に、開始時刻を含み、終了時刻を含まない区間 `[start, end)` を使います。集計期間は Redis のバケット境界ではなく、リクエスト時刻に合わせて移動します。
 
-- Kafka が event source になります。
-- Processor が専用 consumer group で `search-events` を consume します。
-- Redis sorted set が時間単位の search bucket を保存します。
-- `PopularSearchService` は Redis を先に読みます。
-- Redis read model が空の場合は Elasticsearch aggregation に fallback します。
+- **人気検索語**（`/api/search/popular`）: 指定期間（既定は 24 時間）の検索回数が多い順に並べます。
+- **急上昇検索語**（`/api/search/popular/trending`）: 直近 6 時間とその前の 6 時間を比較します。検索記録のない期間は 0 回とし、増加数（`今回の回数 - 前回の回数`）が正の検索語だけを残します。増加数が多い順に並べ、同じ場合は今回の検索回数が多い順に並べます。レスポンスの `count` は増加数ではなく、今回の期間の検索回数です。
+
+例えば 14:37 UTC の場合、前の期間は `[02:37, 08:37)`、直近の期間は `[08:37, 14:37)` です。`08:36:59.999` のイベントは前の期間にだけ、`08:37:00.000` のイベントは直近の期間にだけ含まれます。`14:37:00.000` のイベントは対象外です。
+
+どちらの読み取り経路でも検索語の前後の空白を除き、`ToLowerInvariant()` で小文字に変換します。空の検索語は除外し、大文字と小文字を区別せずに回数を合算します。どちらのランキングも同点の場合は検索語を `OrdinalIgnoreCase` の昇順に並べます。並べ替えた後で `limit` を適用し、1 から連番で順位を付けます。
 
 ## Redis モデル
 
-consume した検索 event は、1 つの sorted set bucket を increment します。
+1 本の Lua スクリプトで、UTC 基準のバケット（`BucketMinutes`、既定は 60 分）ごとに 2 つのキーを更新します。既定のプレフィックスでは次のようになります。
 
 ```text
 jg:search-trends:yyyyMMddHHmm
+jg:search-trends:yyyyMMddHHmm:times
 ```
 
-member は正規化された検索語で、score は検索回数です。Bucket は設定された retention window の後に expire します。
+バケット全体が 1 つの期間に収まる場合は、ソート済みセットから検索語別の合計を読み取ります。バケットの途中に開始時刻、期間の境界、終了時刻のいずれかがある場合は、合計の代わりに `:times` ハッシュを読み取ります。各フィールドは `<バケット開始からの経過ミリ秒>:<検索語>` の組み合わせごとの検索回数です。これにより、進行中のバケットでも期間内のイベントだけを集計できます。両方のキーは最終書き込みから `RetentionHours + 2` 時間後に失効します。
+
+時刻と検索語の組み合わせが多いと、ハッシュのフィールド数がイベント数に近づき、メモリ使用量も増えます。期間の境界ではハッシュ全体を読み取ります。バケットを短くすると境界ごとに読み取る詳細データが減る一方、期間全体で読み取るキーの数は増えます。
+
+旧バージョンのバケットも、全体を集計する場合は既存の合計を使えます。一部だけを集計する必要があるバケットに合計しかなく、時刻の内訳がない場合は、結果全体を Elasticsearch で再集計します。既存のバケットに新しいイベントを書き込む際は、ハッシュに `legacy` と記録し、不完全な内訳を全履歴として扱わないようにします。
+
+Redis から合計のキーだけが消えた場合は、残った時刻別の内訳でバケット全体を読み取り、新しい検索も内訳にだけ加算します。新しい検索しか含まない合計を作り直すことはありません。両方のキーが消えた場合は、検索がなかったバケットと区別できません。
+
+## Elasticsearch へのフォールバック
+
+必要な期間ごとに `@timestamp` で検索イベントを絞り込み、`searchTerm.keyword` の複合集計（composite aggregation）の結果を `after_key` で 1 ページ最大 1,000 件ずつ取得します。全検索語を取得してから順位を付けるため、検索回数の上位に入らない急上昇検索語も拾えます。検索語の種類が多いほど、リクエスト数と集計用のメモリ使用量が増えます。1 ページでも取得に失敗した場合、タイムアウトした場合、応答が不完全な場合は結果全体を破棄します。前の期間の取得失敗を検索 0 回とはみなしません。
 
 ## 設定
 
@@ -63,7 +79,6 @@ member は正規化された検索語で、score は検索回数です。Bucket 
 
 ## 運用メモ
 
-- Processor は Redis 更新後に Kafka offset を commit します。
-- 不正な message は skip して commit するため、consumer group が 1 件の event で停止しません。
-- Redis が利用できない場合は warning を出し、request path を壊さず後で再試行します。
-- Processor がなくても Elasticsearch aggregation fallback により API は継続して動作します。
+- 正常なイベントは Redis 更新後に Kafka のオフセットをコミットします。形式が不正なメッセージは読み飛ばしてコミットします。Redis への書き込みに失敗した場合は警告を記録しますが、そのイベントの再処理は保証されません。
+- 対象イベントと終了時刻が同じなら順位も同じです。ただし、Kafka の消費遅延、Elasticsearch の索引作成の遅れ、イベントの欠落や重複処理、リクエスト時刻の違いにより、取得結果が異なることがあります。
+- キャッシュが有効な場合、人気検索語の結果は Redis から取得した場合は最大 1 分間、Elasticsearch で集計した場合は最大 5 分間キャッシュします。このサービスは急上昇検索語の結果をキャッシュしません。

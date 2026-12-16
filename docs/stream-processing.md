@@ -2,7 +2,7 @@
 
 Language: English | [한국어](stream-processing.ko.md) | [日本語](stream-processing.ja.md)
 
-Jerrygram now includes a lightweight stream processor inside the .NET backend. It consumes Kafka `search-events` in the background and maintains a Redis read model for near-real-time popular and trending search terms.
+The .NET backend consumes Kafka `search-events` in a dedicated consumer group. It maintains Redis counts for popular and trending searches. If Redis returns no results or a read fails, `PopularSearchService` uses Elasticsearch.
 
 ## Flow
 
@@ -12,38 +12,54 @@ sequenceDiagram
     participant Api as .NET API
     participant Kafka as Kafka search-events
     participant Processor as SearchTrendStreamProcessor
-    participant Redis as Redis sorted sets
+    participant Redis as Redis buckets
     participant ES as Elasticsearch fallback
 
     Web->>Api: GET /api/search?query=kafka
     Api->>Kafka: publish SearchEvent
     Processor->>Kafka: consume SearchEvent
-    Processor->>Redis: increment hourly search bucket
+    Processor->>Redis: increment term total and timestamp count
     Web->>Api: GET /api/search/popular
-    Api->>Redis: read rolling popular/trending terms
-    Api->>ES: fallback aggregation if Redis is empty
+    opt Popular result cache miss
+        Api->>Redis: read rolling window
+        opt Empty result or Redis read failure
+            Api->>ES: page through search term counts
+        end
+    end
     Api-->>Web: ranked search terms
 ```
 
-## Why This Exists
+## Rolling Windows and Ranking
 
-The original Kafka path persisted events into Elasticsearch and calculated popular search terms with Elasticsearch aggregations. That is useful, but it is still a query-time batch-style calculation. The stream processor adds a real-time read model:
+Each uncached request fixes one UTC end time at millisecond precision for both readers. Windows use event time and include the start but exclude the end: `[start, end)`. They move with the request, not with Redis bucket boundaries.
 
-- Kafka remains the event source.
-- The processor consumes `search-events` with its own consumer group.
-- Redis sorted sets store hourly search buckets.
-- `PopularSearchService` reads Redis first.
-- Elasticsearch aggregation remains the fallback when the Redis read model is empty.
+- **Popular** (`/api/search/popular`): count searches over the requested period (default 24 hours) and sort by count descending.
+- **Trending** (`/api/search/popular/trending`): compare the latest six hours with the preceding six. Keep only positive increases (`current - previous`, with missing counts treated as zero). Sort by increase descending, then current count descending. The returned `count` is the current count, not the increase.
+
+At 14:37 UTC, the previous window is `[02:37, 08:37)` and the current window is `[08:37, 14:37)`. An event at `08:36:59.999` belongs only to the previous window; `08:37:00.000` belongs only to the current one. An event at `14:37:00.000` is excluded.
+
+Both readers trim terms, lowercase them with `ToLowerInvariant()`, skip blanks and merge counts case-insensitively. Both rankings break remaining ties by term in ascending `OrdinalIgnoreCase` order, apply `limit`, then assign consecutive ranks starting at 1.
 
 ## Redis Model
 
-Each consumed search event increments one sorted set bucket:
+One Lua script updates two keys per UTC bucket (`BucketMinutes`, default 60). With the default prefix:
 
 ```text
 jg:search-trends:yyyyMMddHHmm
+jg:search-trends:yyyyMMddHHmm:times
 ```
 
-The member is the normalized search term and the score is the count. Buckets expire after the configured retention window.
+For a bucket wholly inside one window, the reader uses the sorted set of term totals. For a bucket crossing the start, split or end, it reads the `:times` hash instead. Each field counts one `<milliseconds since bucket start>:<term>` pair. This keeps the partial current bucket live without counting out-of-window events. Both keys expire `RetentionHours + 2` hours after the last write.
+
+The hash can approach one field per event. Memory use grows with distinct timestamp/term pairs, and a boundary read fetches the entire hash. Smaller buckets reduce the amount of detail read at each boundary but increase the number of keys read per window.
+
+Legacy totals still work for whole buckets. If a partial bucket has totals but no timing detail, the reader falls back to Elasticsearch for the entire result. New writes to an old bucket mark its hash as `legacy` so incomplete detail is never mistaken for a complete history.
+
+If Redis evicts only the totals, the reader uses the surviving timing hash even for a whole bucket. Later writes update that hash without restarting the total from a partial count. If both keys disappear, the bucket is indistinguishable from one with no searches.
+
+## Elasticsearch Fallback
+
+For each required window, Elasticsearch filters search events by `@timestamp` and pages through a composite aggregation on `searchTerm.keyword` using `after_key` (up to 1,000 terms per page). Reading all terms before ranking avoids missing a rising term outside the most frequent terms. More distinct terms mean more requests and more memory for counts. A failed, timed-out or incomplete page invalidates the result; a failed previous window is not treated as zero searches.
 
 ## Configuration
 
@@ -63,7 +79,6 @@ The member is the normalized search term and the score is the count. Buckets exp
 
 ## Operational Notes
 
-- The processor commits Kafka offsets after Redis is updated.
-- Malformed messages are skipped and committed so one bad event does not block the consumer group.
-- If Redis is unavailable, processing logs a warning and retries later without breaking the request path.
-- The API still works without the processor because Elasticsearch aggregation remains available.
+- The processor commits valid events after updating Redis. It skips and commits malformed messages. A failed Redis write logs a warning; replay of that event is not guaranteed.
+- The same events and end time give the same ranking. Kafka consumer lag, Elasticsearch indexing delays, missing or replayed events, and different request times can produce different snapshots.
+- With caching enabled, popular results are cached for up to one minute from Redis or five minutes from Elasticsearch. Trending results are not cached by this service.
