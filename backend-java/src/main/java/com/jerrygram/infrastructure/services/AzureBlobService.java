@@ -4,12 +4,13 @@ import com.azure.storage.blob.BlobClient;
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobServiceClient;
 import com.azure.storage.blob.BlobServiceClientBuilder;
+import com.azure.storage.blob.BlobUrlParts;
 import com.azure.storage.blob.models.PublicAccessType;
 import com.jerrygram.application.interfaces.IBlobService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
@@ -66,13 +67,7 @@ public class AzureBlobService implements IBlobService {
     @Override
     public void delete(String blobUrl) {
         try {
-            // Extract container and blob name from URL
-            String[] urlParts = extractBlobInfo(blobUrl);
-            String containerName = urlParts[0];
-            String blobName = urlParts[1];
-            
-            BlobContainerClient containerClient = blobServiceClient.getBlobContainerClient(containerName);
-            BlobClient blobClient = containerClient.getBlobClient(blobName);
+            BlobClient blobClient = resolveBlob(blobUrl);
             
             if (blobClient.exists()) {
                 blobClient.delete();
@@ -93,14 +88,7 @@ public class AzureBlobService implements IBlobService {
     @Override
     public boolean exists(String blobUrl) {
         try {
-            String[] urlParts = extractBlobInfo(blobUrl);
-            String containerName = urlParts[0];
-            String blobName = urlParts[1];
-            
-            BlobContainerClient containerClient = blobServiceClient.getBlobContainerClient(containerName);
-            BlobClient blobClient = containerClient.getBlobClient(blobName);
-            
-            return blobClient.exists();
+            return resolveBlob(blobUrl).exists();
         } catch (Exception e) {
             log.error("Failed to check blob existence: {}", blobUrl, e);
             return false;
@@ -118,17 +106,18 @@ public class AzureBlobService implements IBlobService {
         return containerClient;
     }
 
-    private String[] extractBlobInfo(String blobUrl) {
-        // Example URL: https://storageaccount.blob.core.windows.net/container/blobname
-        String[] parts = blobUrl.split("/");
-        if (parts.length < 5) {
-            throw new IllegalArgumentException("Invalid blob URL format: " + blobUrl);
+    BlobClient resolveBlob(String blobUrl) {
+        // Azurite includes the account in the path; Azure uses the host.
+        String endpoint = blobServiceClient.getAccountUrl();
+        if (blobUrl == null || !blobUrl.startsWith(endpoint.endsWith("/") ? endpoint : endpoint + "/")) {
+            throw new IllegalArgumentException("Blob URL does not belong to the configured storage account");
         }
-        
-        String containerName = parts[3]; // container name
-        String blobName = parts[4]; // blob name
-        
-        return new String[]{containerName, blobName};
+        BlobUrlParts parts = BlobUrlParts.parse(blobUrl);
+        if (!StringUtils.hasText(parts.getBlobContainerName()) || !StringUtils.hasText(parts.getBlobName())) {
+            throw new IllegalArgumentException("Blob URL must include both a container and a blob name");
+        }
+        return blobServiceClient.getBlobContainerClient(parts.getBlobContainerName())
+                .getBlobClient(parts.getBlobName());
     }
 
     private String getFileExtension(String fileName) {
