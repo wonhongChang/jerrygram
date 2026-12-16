@@ -1,101 +1,60 @@
-# レコメンドと Kafka の証跡
+# レコメンドと Kafka
 
-Language: [English](recommendation-and-kafka.md) | [한국어](recommendation-and-kafka.ko.md) | 日本語
+言語: [English](recommendation-and-kafka.md) | [한국어](recommendation-and-kafka.ko.md) | 日本語
 
-この文書は、Jerrygram がレコメンドサービスと Kafka ベースのイベントストリームをどのように使うかを説明し、ローカル Docker スタックから取得した証跡を記録します。
+探索画面は PostgreSQL のデータを使って**投稿**を、検索画面は Kafka のイベントを使って**検索語**を順位付けします。レコメンドサービスは Kafka のイベントを直接読み取りません。
 
-## レコメンドフロー
+## 探索画面
 
-```mermaid
-sequenceDiagram
-    participant Web as React Web
-    participant Api as .NET API
-    participant App as Application Query
-    participant Rec as Node Recommend Service
-    participant Db as PostgreSQL
-    participant Cache as Redis
+`GET /api/explore` を受けた .NET は、ログイン状態と Node.js の応答に応じて次のように投稿を返します。
 
-    Web->>Api: GET /api/explore
-    Api->>App: GetExplorePostsQuery(userId)
-    App->>Rec: GET /recommend?userId={id}
-    Rec->>Db: recent liked captions + candidate posts
-    Rec->>Cache: reuse cached embeddings when available
-    Rec->>Rec: cosine similarity ranking
-    Rec-->>App: posts with score
-    App-->>Api: recommended posts
-    Api-->>Web: ranked explore feed
-```
-
-レコメンドサービスが利用できない、または結果が空の場合、.NET API はユーザーがまだフォローしていない人気投稿に fallback します。これによりレコメンド品質を確認しつつ、UI は継続して利用できます。
-
-## Kafka 検索トレンドフロー
-
-```mermaid
-sequenceDiagram
-    participant Web as React Search UI
-    participant Api as .NET API
-    participant Queue as QueuedEventPublisher
-    participant Kafka as Kafka
-    participant Processor as SearchTrendStreamProcessor
-    participant Redis as Redis
-    participant ES as Elasticsearch
-    participant Kibana as Kibana
-
-    Web->>Api: GET /api/search?query=kafka
-    Api->>Queue: enqueue SearchEvent
-    Queue->>Kafka: publish to search-events
-    Processor->>Kafka: consume search-events
-    Processor->>Redis: update rolling trend buckets
-    Kafka->>ES: Kafka Connect / Logstash indexing
-    Api->>Redis: read popular and trending terms
-    Api->>ES: fallback aggregation over jerrygram-events-*
-    Api-->>Web: /search/popular and /search/popular/trending
-    Kibana->>ES: inspect event indices
-```
-
-重要なのは、検索語が UI に hard-code されていないことです。検索 request は `SearchEvent` を発行し、.NET stream processor が `search-events` を consume して Redis sorted-set bucket を更新します。Elasticsearch は同じ event を `jerrygram-events-*` に保存し、証跡と fallback aggregation を提供します。
-
-## 検索イベント例
-
-```json
-{
-  "eventId": "9b884560-2b1f-4d10-a78b-1c4dc7d40e91",
-  "timestamp": "2026-05-10T00:00:00Z",
-  "userId": "user-jerry",
-  "searchTerm": "kafka",
-  "searchType": "general",
-  "resultCount": 13,
-  "searchDuration": 42,
-  "metadata": {
-    "source": "web"
-  }
-}
-```
-
-## ローカル Docker 証跡
-
-Kafka/Kibana 証跡は 2026-05-10 にローカル Docker スタックで取得しました。Redis stream-processing smoke check は 2026-05-13 に実行しました。
-
-| 画面 / 表面 | 証跡 |
+| 条件 | 結果 |
 | --- | --- |
-| Kafka UI | `jerrygram-local` cluster は online で、topic は `8` 個あります。`search-events`, `post-events`, `user-events` は non-zero offset を持っています。 |
-| Kafka topics | `search-events` offset range `10`-`26`, `post-events` `1`-`20`, `user-events` `0`-`59`. |
-| Stream processor | `SearchTrendStreamProcessor` が `search-events` を consume し、Redis `jg:search-trends:*` bucket を更新します。 |
-| Stream processor smoke | 一時 API instance が `streamtest` search event 3 件を consume し、Redis backed popular-search count `3` を返しました。検証後、一時 test member は削除しました。 |
-| Kibana / Elasticsearch | `jerrygram-events-search-*`, `jerrygram-events-post-*`, `jerrygram-events-user-*` event index が存在します。 |
-| Elasticsearch 件数 | 2026-05-10 index では search `8`, post `5`, user `12` documents. |
-| レコメンドサービス | `GET http://localhost:13001/health` は `status: healthy`, service `jerrygram-recommend`, version `1.0.0` を返します。 |
+| 未ログイン | .NET が Node.js を呼び出さず、公開投稿をいいねの多い順に返します。 |
+| ログイン済みで、OpenAI キーがない、またはいいね履歴にキャプションがない | `GET /recommend?userId={id}` がキャプションのある公開投稿を新しい順に返します。OpenAI は呼び出しません。 |
+| ログイン済みで、キーといいね履歴のキャプションがある | Node.js がいいねした投稿のキャプションを連結し、各候補をそのテキストとのコサイン類似度が高い順に並べます。埋め込みがキャッシュにない場合はキャプションのテキストを OpenAI に送信します。 |
+| Node.js が空の配列を返す、またはエラーやタイムアウトが発生する | .NET がフォロー中のアカウントを除外し、公開投稿をいいねの多い順に返します。 |
 
-![Kafka UI topics](assets/screenshots/kafka-ui-topics.png)
+最新の投稿が返った場合は正常な応答として扱い、人気投稿に切り替えません。スコアの計算例とキャッシュ設定は[レコメンド API](../jerrygram-recommend/README.ja.md)を参照してください。
 
-![Kibana event indices](assets/screenshots/kibana-indices.png)
+## イベント処理
 
-## デモ手順
+.NET API がイベントをキューに入れ、バックグラウンド処理が Kafka に送信します。既定の構成では、Logstash が次の 3 つのトピックを読み取り、Elasticsearch の日別インデックスに書き込みます。
 
-1. `http://localhost:13000` でアプリを開きます。
-2. seed ユーザーでログインします。
-3. `kafka` を複数回検索します。
-4. Kafka UI `http://localhost:18081/ui/clusters/jerrygram-local/all-topics` で `search-events` を確認します。
-5. Redis で `jg:search-trends:*` key を確認し、stream processor read model を検証します。
-6. Kibana `http://localhost:15601/app/management/data/index_management/indices` で `jerrygram-events-search-*` を確認します。
-7. 検索画面を再度開き、繰り返し検索語がトレンド一覧に反映されていることを確認します。
+| トピック | イベント例 | インデックス |
+| --- | --- | --- |
+| `post-events` | 投稿の作成・削除、いいね・取り消し、コメント | `jerrygram-events-post-*` |
+| `user-events` | 登録、ログイン、プロフィール閲覧、フォロー・解除 | `jerrygram-events-user-*` |
+| `search-events` | 検索とオートコンプリートのリクエスト | `jerrygram-events-search-*` |
+
+.NET の `SearchTrendStreamProcessor` は別のコンシューマーグループで `search-events` だけを読み取り、Redis の `jg:search-trends:*` に検索語別の合計と時刻別の回数を記録します。Kafka Connect は任意です。`--profile connect` でワーカーを起動しても、シンクコネクタは自動登録されません。
+
+オートコンプリートも集計するため、画面での 1 回の検索から複数のイベントが発生することがあります。`/api/search/popular` は既定で直近 24 時間の検索回数が多い順に並べます。`/api/search/popular/trending` は直近 6 時間とその前の 6 時間を比較し、検索回数が増えた語だけを増加数の多い順に並べます。応答の `count` は増加数ではなく直近 6 時間の検索回数です。
+
+人気検索語の結果がキャッシュにない場合と、急上昇検索語を取得する場合は、.NET が最初に Redis を読み取ります。結果が空の場合や読み取りに失敗した場合だけ Elasticsearch で集計します。期間の境界と順位の決め方は[ストリーム処理ガイド](stream-processing.ja.md)を参照してください。
+
+## ローカル検証
+
+新しいローカル環境で [Docker スタックと .NET API](../README.ja.md) を起動し、Logstash がトピックを購読するまで待ちます。リポジトリのルートから[シード投入と検証のスクリプト](../infra/seed/README.ja.md)を一度実行します。
+
+```powershell
+Invoke-RestMethod 'http://localhost:13001/health'
+.\infra\seed\seed-jerrygram.ps1
+.\infra\seed\verify-jerrygram-demo.ps1
+```
+
+`status`（プロセスの応答状態）、`recommendationMode`（`recent` または `personalized`）、`cache.backend`、`cache.redisReady` を確認します。`healthy` は OpenAI を呼び出したことを意味しません。検証結果の `kafkaTopicOffsets` と `elasticsearchEventIndices`、`popularSearches`、`trendingSearches` を見比べます。末尾オフセットはログ上の位置であり、文書数ではありません。
+
+反映が遅い場合は検証スクリプトだけを再実行してください。シードを再投入すると検索イベントが増えます。索引の更新は非同期です。人気検索語は Redis から取得した場合は最大 1 分間、Elasticsearch で集計した場合は最大 5 分間キャッシュされます。
+
+## 隔離環境での検証: 2026-12-16
+
+OpenAI キーを空にした新しい Docker スタックと .NET API でアカウントを 3 件作成し、シード画像を 3 枚アップロードしました。Azurite から各画像を取得した際の応答はすべて HTTP 200 でした。稼働状態は `recommendationMode: recent`、`cache.redisReady: true` でした。検索 8 回の後、`search-events` の末尾オフセットは 8、Elasticsearch の検索文書は 8 件でした。上位の検索語は `kafka`（3 回）と `realtime`（2 回）でした。
+
+## 過去の画面: 2026-05-10
+
+以下の Kafka UI と Kibana の画面は以前のローカル環境で撮影したものです。画面上の数値は 12 月の検証結果ではありません。
+
+![5 月の Kafka UI トピック](assets/screenshots/kafka-ui-topics.png)
+
+![5 月の Kibana イベントインデックス](assets/screenshots/kibana-indices.png)

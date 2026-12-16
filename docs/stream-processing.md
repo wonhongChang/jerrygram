@@ -1,4 +1,4 @@
-# Kafka Stream Processing
+# Search trends with Kafka and Redis
 
 Language: English | [한국어](stream-processing.ko.md) | [日本語](stream-processing.ja.md)
 
@@ -15,7 +15,7 @@ sequenceDiagram
     participant Redis as Redis buckets
     participant ES as Elasticsearch fallback
 
-    Web->>Api: GET /api/search?query=kafka
+    Web->>Api: GET /api/search?query=coffee
     Api->>Kafka: publish SearchEvent
     Processor->>Kafka: consume SearchEvent
     Processor->>Redis: increment term total and timestamp count
@@ -39,6 +39,29 @@ Each uncached request fixes one UTC end time at millisecond precision for both r
 At 14:37 UTC, the previous window is `[02:37, 08:37)` and the current window is `[08:37, 14:37)`. An event at `08:36:59.999` belongs only to the previous window; `08:37:00.000` belongs only to the current one. An event at `14:37:00.000` is excluded.
 
 Both readers trim terms, lowercase them with `ToLowerInvariant()`, skip blanks and merge counts case-insensitively. Both rankings break remaining ties by term in ascending `OrdinalIgnoreCase` order, apply `limit`, then assign consecutive ranks starting at 1.
+
+## What a search counts
+
+The unit is a recorded request, not a unique person or an Enter key press. The API publishes general, hashtag and autocomplete requests. All three count. Pausing while typing `week` before submitting `weekend` can put both strings in the ranking. `coffee` and `#coffee` are different terms.
+
+[Event producer](../backend-dotnet/WebApi/Controllers/SearchController.cs) · [Browser requests](../frontend-react/src/pages/SearchPage.tsx)
+
+## Regression: when one millisecond changes the leader
+
+Previously Redis counted the whole hour containing the six-hour boundary twice. The fallback selected frequent terms first, so a less frequent but faster-rising term could lose. Both paths now use the same [window](../backend-dotnet/Infrastructure/Services/SearchTrendWindow.cs) and [ordering rules](../backend-dotnet/Infrastructure/Services/SearchTrendRanking.cs).
+
+Isolated Docker check on 2026-12-16, clock fixed at 14:37 UTC, response cache bypassed. The two initial terms were `커피` (coffee, 10 → 11, +1) and `산책` (walk, 2 → 7, +5). The four additional walk requests arrived one millisecond before the cutoff; the fifth was exactly on it.
+
+| Total events | New input | Walk increase | Trending #1 in both stores |
+| ---: | --- | ---: | --- |
+| 30 | Initial set | 7 − 2 = +5 | Walk |
+| 34 | 4 × `08:36:59.999` | 7 − 6 = +1 | Coffee (11 vs 7) |
+| 35 | 1 × `08:37:00.000` | 8 − 6 = +2 | Walk |
+| 39 | 4 events around the 24 h endpoints | 8 − 6 = +2 | Walk |
+
+At all four checkpoints, counts and ranks matched after both consumers caught up. This was a controlled integration check, not a latency benchmark or a live-cluster CI test.
+
+[Boundary tests](../backend-dotnet/Infrastructure.Tests/SearchTrendWindowTests.cs) · [Fallback tests](../backend-dotnet/Infrastructure.Tests/PopularSearchServiceTests.cs) · [Local check](recommendation-and-kafka.md)
 
 ## Redis Model
 
@@ -64,16 +87,18 @@ For each required window, Elasticsearch filters search events by `@timestamp` an
 ## Configuration
 
 ```json
-"SearchTrendStreamProcessor": {
-  "Enabled": true,
-  "BootstrapServers": "localhost:19092",
-  "Topic": "search-events",
-  "ConsumerGroup": "jerrygram-search-trend-processor",
-  "ClientId": "jerrygram-search-trend-processor",
-  "AutoOffsetReset": "Earliest",
-  "PollTimeoutMs": 1000,
-  "RetentionHours": 168,
-  "BucketMinutes": 60
+{
+  "SearchTrendStreamProcessor": {
+    "Enabled": true,
+    "BootstrapServers": "localhost:19092",
+    "Topic": "search-events",
+    "ConsumerGroup": "jerrygram-search-trend-processor",
+    "ClientId": "jerrygram-search-trend-processor",
+    "AutoOffsetReset": "Earliest",
+    "PollTimeoutMs": 1000,
+    "RetentionHours": 168,
+    "BucketMinutes": 60
+  }
 }
 ```
 

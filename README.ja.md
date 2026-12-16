@@ -1,157 +1,115 @@
 # Jerrygram
 
-Language: [English](README.md) | [한국어](README.ko.md) | 日本語
+Jerrygram は日々の出来事を写真で共有する SNS です。**Home** でフォロー中の友人の近況を見たり、**Explore** で新しい写真に出会ったり。気に入った写真のタグを **Search** で検索すれば、同じテーマの投稿も見つかります。
+
+[English](README.md) | [한국어](README.ko.md) | 日本語
 
 [![Build and test](https://github.com/wonhongChang/jerrygram/actions/workflows/ci.yml/badge.svg)](https://github.com/wonhongChang/jerrygram/actions/workflows/ci.yml)
 
-Jerrygram は React、ASP.NET Core、PostgreSQL、Redis、Blob Storage、Elasticsearch、Kafka、Logstash、Kibana、Node.js レコメンドサービスで構成された Instagram 風のソーシャルアプリです。
+[アーキテクチャ](#アーキテクチャ) · [ローカルで試す](#ローカルで試す) · [開発ガイド](#開発ガイド)
 
-## 一目でわかる概要
+![Jerrygram の Explore に並ぶ富士山、いちごのケーキ、海沿いの電車、コーヒー、桜並木、東京タワーの写真。](docs/assets/screenshots/jerrygram-explore.png)
 
-| 領域 | Jerrygram で示していること |
+**「ここ、富士駅の近くですか？」** Ada の写真に Linus がコメントすると、北口から歩いてすぐだと返事が届きました。行ってみたい場所の投稿はブックマークしておくと、**プロフィール → Saved** から見返せます。自分で写真を投稿するときには、全員に公開するかフォロワーだけに見せるかを選べます。
+
+| 写真の下で交わすコメント | タグを添えて公開範囲を選択 |
 | --- | --- |
-| Product flow | 登録/ログイン、フィード、投稿アップロード、プロフィール、検索、通知、保存済み投稿、探索レコメンド |
-| Backend | layered architecture の ASP.NET Core Web API、EF Core、Redis cache、Blob Storage、Elasticsearch、Kafka event、JWT auth |
-| Event analytics | 検索/投稿/ユーザー event が Kafka に流れ、検索 event は Redis read model に stream processing されて Search 画面の Live trends パネルを動かし、`jerrygram-events-*` index にも保存される |
-| Recommendation | Node.js service が caption embedding、Redis cache、cosine similarity で候補投稿を並べる |
-| Java coverage | Java 21 + Spring Boot backend を代替実装として保持し、CI で検証 |
-| Quality gates | GitHub Actions build/test、.NET tests、Java smoke test、Node recommendation tests、React unit test、Playwright E2E |
+| ![写真の下で交わすコメント](docs/assets/screenshots/jerrygram-detail.png) | ![タグを添えて公開範囲を選択](docs/assets/screenshots/jerrygram-create.png) |
 
-現在検証している基本の実行経路は次のとおりです。
+<details>
+<summary>ホーム、プロフィール、検索、新規登録の画面を見る</summary>
 
-- React Web UI: `http://localhost:13000`
-- ASP.NET Core Web API: `http://localhost:5018`
-- Docker インフラ: PostgreSQL、Redis、Elasticsearch、Kafka、Kafka UI、Logstash、Kibana、Kafka Connect、レコメンドサービス
+| フォロー中の人の投稿 | プロフィールと保存した投稿 |
+| --- | --- |
+| ![フォロー中の人の投稿](docs/assets/screenshots/jerrygram-feed.png) | ![プロフィールと保存した投稿](docs/assets/screenshots/jerrygram-profile.png) |
 
-リポジトリには Java/Spring Boot バックエンドも含まれています。現在の Web UI はデフォルトで .NET API に接続します。
+| タグ検索と検索トレンド | 新規登録 |
+| --- | --- |
+| ![タグ検索と検索トレンド](docs/assets/screenshots/jerrygram-search.png) | ![新規登録](docs/assets/screenshots/jerrygram-register.png) |
+
+[画面の再現方法と写真の出典](frontend-react/README.ja.md)
+
+</details>
+
+画面は React アプリにサンプルデータを表示して撮影しました。[ローカルデモ](infra/seed/README.ja.md)では、3つのアカウントと別の投稿3件を使って、フォローや「いいね」、保存を試せます。
 
 ## アーキテクチャ
 
-![Jerrygram architecture](docs/assets/jerrygram-architecture.png)
+### 投稿した写真が Home と Explore に届くまで
 
-バックエンド内部構造は [docs/backend-architecture.ja.md](docs/backend-architecture.ja.md) にまとめています。
+![React が ASP.NET Core を呼び出し、API と Node.js の推薦サービスが PostgreSQL と Redis を共有します。](docs/assets/photo-app.svg)
 
-## デモ画面
+写真は **Azure Blob Storage** に、写真の URL、投稿の本文、公開範囲、フォロー関係は **PostgreSQL** に保存します。Home には自分とフォロー中の人の投稿が新着順に並びます。フィードが空の場合には、代わりに公開投稿を表示します。
 
-![登録画面](docs/assets/screenshots/jerrygram-register.png)
+**Explore ではフォローしていない人の写真にも出会えます。** ログイン後は Node.js が本文のある公開投稿を新しい順に最大100件取得します。個人向けの推薦では、最近「いいね」した投稿と候補の投稿の本文を比べ、意味が近いものを上位に並べます。画像やブックマークは使いません。OpenAI のキーや比較できる本文がなければ新着順で、推薦の取得に失敗した場合や結果が空の場合はフォローしていない人の人気投稿を表示します。
 
-![フィード画面](docs/assets/screenshots/jerrygram-feed.png)
+### 写真を探すと、検索ランキングにも反映されます
 
-![リアルタイム検索トレンド画面](docs/assets/screenshots/jerrygram-search.png)
+![.NET が Kafka の検索イベントを読み、Redis に集計します。読み出せない場合は Logstash が Elasticsearch に保存したイベントを使います。](docs/assets/search-events.svg)
 
-## ドキュメント
+`#weekend` と入力すると、API は PostgreSQL からそのタグの投稿を探します。通常の本文検索には Elasticsearch を使います。どちらの検索でもランキングの更新を待つ必要はありません。
 
-- [バックエンドアーキテクチャ](docs/backend-architecture.ja.md)
-- [レコメンドと Kafka の証跡](docs/recommendation-and-kafka.ja.md)
-- [Kafka stream processing](docs/stream-processing.ja.md)
-- [Elasticsearch インデックス一覧](docs/elasticsearch-indexes.ja.md)
-- [環境変数とシークレット設定](docs/env-and-secrets.ja.md)
-- [シードデータ](infra/seed/README.ja.md)
+検索と並行して、.NET API は **Kafka** に検索イベントを送ります。API 内のワーカーが **Redis** に検索回数を集計し、集計結果が空の場合や読み取りに失敗した場合は、Logstash が Elasticsearch に保存した履歴を使います。検索画面の表示中は10秒ごとに順位を取得しますが、集計やキャッシュの影響で反映が遅れることがあります。
 
-## コンポーネント README
+## ローカルで試す
 
-- [.NET バックエンド](backend-dotnet/README.ja.md)
-- [Java バックエンド](backend-java/README.ja.md)
-- [React フロントエンド](frontend-react/README.ja.md)
-- [レコメンドサービス](jerrygram-recommend/README.ja.md)
+Docker Compose v2、.NET 8 SDK、Node.js 20 または 22、npm、PowerShell が必要です。各ターミナルでは最初にリポジトリのルートに移動してください。データストア、Kafka、監視ツール、推薦サービスは Docker で、.NET API と React 開発サーバーはホストで起動します。OpenAI のキーは任意です。
 
-## 機能
+> デモには公開してもよい写真を使ってください。フォロワー限定の投稿でも、画像の URL を知っている人は写真を開ける場合があります。OpenAI のキーを設定すると、推薦に使う投稿の本文が OpenAI に送信され、料金が発生することがあります。
 
-- 登録、ログイン、ログアウト、現在ユーザー取得を含む JWT 認証
-- multipart アップロードによる写真投稿作成
-- ホームフィード、公開投稿、投稿詳細、探索、プロフィール、検索画面
-- いいね、コメント、フォロー、通知、プロフィール編集、保存済み投稿
-- Redis キャッシュとインメモリ fallback
-- Elasticsearch による検索と探索
-- .NET API からの Kafka イベント発行
-- Redis にほぼリアルタイムの検索トレンドを蓄積する Kafka consumer stream processing
-- Search 画面の Live trends パネルが stream processing read model を 10 秒ごとに再取得
-- Kafka から Logstash/Kafka Connect を経由して Elasticsearch に保存するイベントパイプライン
-- `jerrygram-events-*` を確認できる Kibana 構成
-- キャプション embedding と cosine similarity で候補投稿を並べる Node.js レコメンドサービス
-- 登録、フィード操作、Kafka ベースの検索トレンドを検証する Playwright E2E テスト
-
-## ローカルポート
-
-Jerrygram は他の Docker プロジェクトと衝突しにくいようにホストポートを調整しています。
-
-| サービス | URL / ホストポート |
-| --- | --- |
-| React Web UI | `http://localhost:13000` |
-| ASP.NET Core API | `http://localhost:5018` |
-| レコメンドサービス | `http://localhost:13001` |
-| PostgreSQL | `localhost:15433` |
-| Redis | `localhost:16380` |
-| Elasticsearch | `http://localhost:19200` |
-| Kafka | `localhost:19092` |
-| Kafka UI | `http://localhost:18081` |
-| Kibana | `http://localhost:15601` |
-| Logstash API | `http://localhost:19600` |
-| Kafka Connect | `http://localhost:18083` |
-
-## セットアップ
+**1. インフラと API を起動**
 
 ```powershell
-Copy-Item .env.example .env
-Copy-Item backend-dotnet/WebApi/appsettings.example.json backend-dotnet/WebApi/appsettings.json
-Copy-Item frontend-react/.env.example frontend-react/.env
-Copy-Item jerrygram-recommend/.env.example jerrygram-recommend/.env
-Copy-Item backend-java/.env.example backend-java/.env
+./infra/setup-local.ps1
+docker compose -f docker-compose.yml -f docker-compose.kafka-elk-extended.yml up -d --build --wait --wait-timeout 240
+dotnet run --project backend-dotnet/WebApi/WebApi.csproj --launch-profile http
 ```
 
-シークレットの扱いは [docs/env-and-secrets.ja.md](docs/env-and-secrets.ja.md) を参照してください。
+セットアップでは未作成のファイルだけを作ります。HTTP プロファイルは開発環境でデータベースのマイグレーションを実行します。写真の保存には Azure Blob のローカルエミュレーター Azurite を使うため、クラウドのアカウントは不要です。 [実行ポリシー・設定・ポートの競合](docs/env-and-secrets.ja.md)
 
-## Docker インフラの起動
-
-```powershell
-docker compose -f docker-compose.yml -f docker-compose.kafka-elk-extended.yml up -d
-```
-
-## .NET API の起動
-
-```powershell
-dotnet run --project backend-dotnet/WebApi/WebApi.csproj --urls http://localhost:5018
-```
-
-## React Web の起動
+**2. 別のターミナルで Web アプリを起動**
 
 ```powershell
 cd frontend-react
-npm install
+npm ci
 npm start
 ```
 
-現在のフロントエンドは Vite ではなく Create React App(`react-scripts`) です。検証済みのローカル実行では React dev server を Docker の外で起動し、Docker はインフラとバックエンド周辺サービスに集中させています。この方が HMR が速く、デバッグも単純で、他の Docker プロジェクトとのポート衝突も減らせます。デプロイ用パッケージングやワンコマンドデモが必要になったら、フロントエンド用 Docker image を別途追加できます。
+[Jerrygram](http://localhost:13000) で新規登録するか、次の手順でデモ用のアカウントを作ります。開発環境では [Swagger](http://localhost:5018/swagger) で API を確認できます。
 
-## シードと証跡
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\infra\seed\seed-jerrygram.ps1
-powershell -ExecutionPolicy Bypass -File .\infra\seed\verify-jerrygram-demo.ps1
-```
-
-## 検証
+**3. 任意：3つ目のターミナルでデモデータを追加**
 
 ```powershell
-dotnet build backend-dotnet/WebApi/WebApi.csproj --configuration Release
-dotnet test backend-dotnet/Domain.Tests/Domain.Tests.csproj --configuration Release
-dotnet test backend-dotnet/Infrastructure.Tests/Infrastructure.Tests.csproj --configuration Release
+./infra/seed/seed-jerrygram.ps1
+./infra/seed/verify-jerrygram-demo.ps1
 ```
 
-```powershell
-cd backend-java
-.\gradlew.bat test
-```
+新しいローカル DB にデータを入れた後、`jerry@example.com` / `Jerrygram123!` でログインできます。既存のユーザーと重複すると `jerry+seed@example.com` になる場合があるため、出力を確認してください。再実行時に検索8件を追加したくない場合は `-SkipSearches` を付けます。
+
+**ログイン後の確認：** Home にフォロー中の Ada と Linus の投稿が、プロフィールの Saved に Linus の投稿が表示されます。集計が終わると、デモで実行した `kafka` 3回と `realtime` 2回の検索が Search に反映されます。反映が遅い場合は、データを追加せず検証スクリプトだけを再実行してください。
+
+各サーバーのターミナルで Ctrl+C を押し、ルートで次を実行します。データ用のボリュームは残ります。
 
 ```powershell
-cd frontend-react
-npm.cmd run test:ci
-npm.cmd run e2e
+docker compose -f docker-compose.yml -f docker-compose.kafka-elk-extended.yml stop
 ```
 
-```powershell
-cd jerrygram-recommend
-npm.cmd test
-npm.cmd run lint
-npm.cmd audit --omit=dev
-```
+## 開発ガイド
+
+| 知りたいこと | 関連ドキュメント |
+| --- | --- |
+| フィードに表示する投稿はどこで決まる？ | [React と TypeScript](frontend-react/README.ja.md) · [ASP.NET Core](backend-dotnet/README.ja.md) · [バックエンド構成](docs/backend-architecture.ja.md) |
+| 「いいね」は次のおすすめにどう影響する？ | [Node.js のスコア計算と埋め込み](jerrygram-recommend/README.ja.md) · [推薦と Kafka](docs/recommendation-and-kafka.ja.md) |
+| 人気と急上昇はどう違う？ | [24時間の検索回数と6時間の増加数](docs/stream-processing.ja.md) · [Elasticsearch インデックス](docs/elasticsearch-indexes.ja.md) |
+| ポートの変更やデモデータの再登録は？ | [環境設定](docs/env-and-secrets.ja.md) · [デモデータ](infra/seed/README.ja.md) |
+| Java はどこで使う？ | [Java 21 と Spring Boot](backend-java/README.ja.md) で実装した別の API が PostgreSQL を共有します。標準構成では起動しません。 |
+
+[CI](.github/workflows/ci.yml) ではビルドと自動テストを実行します。Playwright は模擬 API 応答を使って画面を確認します。サービス間の連携は別の Docker 環境で検証しました。
+
+<details>
+<summary>写真のアップロードと検索語の集計に関する検証結果</summary>
+
+- [新しい環境でのデモ](docs/recommendation-and-kafka.ja.md)：投稿した写真3枚はすべて HTTP 200 で取得できました。検索8回の後、Kafka の終了オフセットは8、Elasticsearch の検索イベントは8件でした。OpenAI のキーを使っていないため、個人向け推薦の品質は評価していません。
+- [集計期間の境界テスト](docs/stream-processing.ja.md)：境界での二重集計と代替集計での順位の違いを修正し、合成イベント計39件を4段階で追加しました。各段階で人気・急上昇ともに Redis と Elasticsearch の順位と回数が一致しました。
+
+</details>

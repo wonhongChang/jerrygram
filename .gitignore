@@ -637,6 +637,8 @@ jerrygram-recommend/node_modules/
 !/docs/assets/
 /docs/assets/*
 !/docs/assets/jerrygram-architecture.png
+!/docs/assets/photo-app.svg
+!/docs/assets/search-events.svg
 !/docs/assets/backend-architecture.svg
 !/docs/assets/screenshots/
 !/docs/assets/screenshots/*.png

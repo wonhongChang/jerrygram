@@ -1,79 +1,40 @@
-# Jerrygram .NET Backend
+# Jerrygram · ASP.NET Core
 
-Language: English | [한국어](README.ko.md) | [日本語](README.ja.md)
+English | [한국어](README.ko.md) | [日本語](README.ja.md)
 
-ASP.NET Core Web API for Jerrygram. This is the default backend used by the React web UI.
+This is the default API for the [React app](../frontend-react/README.md). It handles accounts, uploads, feeds and search. A background worker also maintains search trends. The Java service is a separate implementation, not a dependency.
 
-## Stack
+## Run from the repository root
 
-- .NET 8
-- ASP.NET Core Web API
-- Entity Framework Core
-- PostgreSQL
-- Redis cache with in-memory fallback
-- Elasticsearch search
-- Kafka event publishing
-- Azure-compatible Blob Storage support
-- xUnit tests
-
-## Projects
-
-```text
-backend-dotnet/
-|- Application/            commands, queries, DTOs, interfaces
-|- Domain/                 entities, constants, value objects
-|- Persistence/            EF Core DbContext, migrations, repositories
-|- Infrastructure/         auth, cache, blob, search, Kafka, recommendation clients
-|- WebApi/                 controllers, middleware, validators, startup
-|- Domain.Tests/           domain behavior tests
-|- Infrastructure.Tests/   infrastructure query tests
-\- Jerrygram/              Visual Studio solution
-```
-
-## Local Configuration
-
-Copy the example config before running locally:
+Use the .NET 8 SDK and Docker Compose v2. The [local setup](../docs/env-and-secrets.md) creates a missing `WebApi/appsettings.json` from the template and generates a signing key. Keep existing connection strings in sync with Compose.
 
 ```powershell
-Copy-Item WebApi/appsettings.example.json WebApi/appsettings.json
+./infra/setup-local.ps1
+docker compose -f docker-compose.yml -f docker-compose.kafka-elk-extended.yml up -d --build --wait --wait-timeout 240
+dotnet run --project backend-dotnet/WebApi/WebApi.csproj --launch-profile http
 ```
 
-The checked-in Docker config uses the adjusted local ports from the root compose files.
+The `http` profile runs in Development, exposes [Swagger](http://localhost:5018/swagger) and applies EF Core migrations at startup. Outside Development, migrations are off by default. Set `Database__ApplyMigrationsOnStartup` explicitly to override that policy. Migrations include a welcome post, not the [three demo accounts](../infra/seed/README.md).
 
-## Commands
+## Follow a request
 
-From the repository root:
+| Request | Entry point and behavior |
+| --- | --- |
+| `POST /api/auth/register`, `POST /api/auth/login` | [AuthController](WebApi/Controllers/AuthController.cs) · Issue a JWT for subsequent requests. |
+| `POST /api/posts` | [CreatePostCommandHandler](Application/Commands/Posts/CreatePostCommandHandler.cs) · Upload multipart images to Blob storage, save the post, update search and invalidate caches. |
+| `GET /api/posts/feed` | [PostRepository](Persistence/Repositories/PostRepository.cs) · Filter by author, visibility and follow relationships. |
+| `GET /api/explore` | [GetExplorePostsQueryHandler](Application/Queries/Posts/GetExplorePostsQueryHandler.cs) · Call Node.js for signed-in users or use the popularity fallback. |
+| `GET /api/search?query=%23coffee` | [SearchService](Infrastructure/Services/SearchService.cs) · Use PostgreSQL for explicit hashtags and Elasticsearch for text. |
+| `GET /api/search/popular`, `GET /api/search/popular/trending` | [PopularSearchService](Infrastructure/Services/PopularSearchService.cs) · Read Redis counts first, then aggregate indexed events if needed. |
+
+[Layers, cache lifetimes and failures](../docs/backend-architecture.md) · [Trending algorithm](../docs/stream-processing.md)
+
+## Build and test
 
 ```powershell
-dotnet restore backend-dotnet/WebApi/WebApi.csproj
-dotnet build backend-dotnet/WebApi/WebApi.csproj --configuration Release
-dotnet test backend-dotnet/Domain.Tests/Domain.Tests.csproj --configuration Release
-dotnet test backend-dotnet/Infrastructure.Tests/Infrastructure.Tests.csproj --configuration Release
+dotnet build backend-dotnet/WebApi/WebApi.csproj -c Release
+dotnet test backend-dotnet/Domain.Tests/Domain.Tests.csproj -c Release
+dotnet test backend-dotnet/Infrastructure.Tests/Infrastructure.Tests.csproj -c Release
 ```
 
-Run the API:
-
-```powershell
-dotnet run --project backend-dotnet/WebApi/WebApi.csproj --urls http://localhost:5018
-```
-
-## API Areas
-
-- `POST /api/auth/register`
-- `POST /api/auth/login`
-- `GET /api/posts`
-- `POST /api/posts`
-- `GET /api/posts/feed`
-- `GET /api/explore`
-- `GET /api/search`
-- `GET /api/search/popular`
-- `GET /api/search/popular/trending`
-- `GET /api/users/me`
-- `GET /api/users/{username}`
-- `GET /api/notifications`
-
-## Notes
-
-- `bin/`, `obj/`, `*.user`, local `appsettings.json`, and `appsettings.Development.json` are ignored and should not be committed.
-- `appsettings.example.json` is the shared local template.
-- Kafka events are published by the API and consumed into Elasticsearch through the local analytics pipeline.
+These tests do not start Docker. They cover domain rules, time boundaries and simulated Elasticsearch responses. For a live check use the [seed and verification scripts](../infra/seed/README.md).

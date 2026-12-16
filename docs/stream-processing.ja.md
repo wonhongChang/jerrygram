@@ -1,4 +1,4 @@
-# Kafka Stream Processing
+# Kafka と Redis による検索トレンドの集計
 
 Language: [English](stream-processing.md) | [한국어](stream-processing.ko.md) | 日本語
 
@@ -15,7 +15,7 @@ sequenceDiagram
     participant Redis as Redis buckets
     participant ES as Elasticsearch fallback
 
-    Web->>Api: GET /api/search?query=kafka
+    Web->>Api: GET /api/search?query=coffee
     Api->>Kafka: publish SearchEvent
     Processor->>Kafka: consume SearchEvent
     Processor->>Redis: increment term total and timestamp count
@@ -39,6 +39,29 @@ sequenceDiagram
 例えば 14:37 UTC の場合、前の期間は `[02:37, 08:37)`、直近の期間は `[08:37, 14:37)` です。`08:36:59.999` のイベントは前の期間にだけ、`08:37:00.000` のイベントは直近の期間にだけ含まれます。`14:37:00.000` のイベントは対象外です。
 
 どちらの読み取り経路でも検索語の前後の空白を除き、`ToLowerInvariant()` で小文字に変換します。空の検索語は除外し、大文字と小文字を区別せずに回数を合算します。どちらのランキングも同点の場合は検索語を `OrdinalIgnoreCase` の昇順に並べます。並べ替えた後で `limit` を適用し、1 から連番で順位を付けます。
+
+## 集計対象
+
+数える単位は利用者数や検索ボタンを押した回数ではなく、記録されたリクエストです。通常検索、ハッシュタグ検索、入力候補の取得が対象です。`week` で入力を止めてから `weekend` を検索すると両方が集計される場合があります。`coffee` と `#coffee` は別の語です。
+
+[イベント生成](../backend-dotnet/WebApi/Controllers/SearchController.cs) · [画面のリクエスト](../frontend-react/src/pages/SearchPage.tsx)
+
+## 再検証：1ミリ秒の差で首位が変わる例
+
+以前は Redis で境界を含む1時間を両方の期間に加算していました。代替集計では検索回数の上位だけを先に選んでいたため、件数が少なくても伸びの大きな語を見落とす場合がありました。両経路で[期間](../backend-dotnet/Infrastructure/Services/SearchTrendWindow.cs)と[順位の規則](../backend-dotnet/Infrastructure/Services/SearchTrendRanking.cs)を統一しました。
+
+2026-12-16 に独立した Docker 環境で時刻を14:37（UTC）に固定し、応答キャッシュを使わずに検証しました。`커피`（コーヒー）は10回から11回へ、`산책`（散歩）は2回から7回へ増えました。散歩を境界の1ミリ秒前に4件、境界ちょうどに1件追加しました。
+
+| 累計入力 | 追加入力 | 散歩の増加数 | 両経路の急上昇1位 |
+| ---: | --- | ---: | --- |
+| 30 | 初期データ | 7 − 2 = +5 | 散歩 |
+| 34 | 4 × `08:36:59.999` | 7 − 6 = +1 | コーヒー（直近11回対7回） |
+| 35 | 1 × `08:37:00.000` | 8 − 6 = +2 | 散歩 |
+| 39 | 24時間の両端付近に4件 | 8 − 6 = +2 | 散歩 |
+
+両方の処理が追いついた4時点で、人気順と急上昇の件数・順位が一致しました。これは独立した結合検証であり、速度測定や CI での実クラスタ試験ではありません。
+
+[境界テスト](../backend-dotnet/Infrastructure.Tests/SearchTrendWindowTests.cs) · [代替集計のテスト](../backend-dotnet/Infrastructure.Tests/PopularSearchServiceTests.cs) · [ローカル検証](recommendation-and-kafka.ja.md)
 
 ## Redis モデル
 
@@ -64,16 +87,18 @@ Redis から合計のキーだけが消えた場合は、残った時刻別の�
 ## 設定
 
 ```json
-"SearchTrendStreamProcessor": {
-  "Enabled": true,
-  "BootstrapServers": "localhost:19092",
-  "Topic": "search-events",
-  "ConsumerGroup": "jerrygram-search-trend-processor",
-  "ClientId": "jerrygram-search-trend-processor",
-  "AutoOffsetReset": "Earliest",
-  "PollTimeoutMs": 1000,
-  "RetentionHours": 168,
-  "BucketMinutes": 60
+{
+  "SearchTrendStreamProcessor": {
+    "Enabled": true,
+    "BootstrapServers": "localhost:19092",
+    "Topic": "search-events",
+    "ConsumerGroup": "jerrygram-search-trend-processor",
+    "ClientId": "jerrygram-search-trend-processor",
+    "AutoOffsetReset": "Earliest",
+    "PollTimeoutMs": 1000,
+    "RetentionHours": 168,
+    "BucketMinutes": 60
+  }
 }
 ```
 

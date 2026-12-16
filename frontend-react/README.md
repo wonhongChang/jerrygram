@@ -2,7 +2,7 @@
 
 Language: English | [한국어](README.ko.md) | [日本語](README.ja.md)
 
-React + TypeScript web UI for Jerrygram. It connects to the .NET API by default and covers authentication, feed, post creation, profile, search, notifications, comments, saved posts, and Kafka-backed search trend screens.
+React + TypeScript web UI for Jerrygram. It supports sign-up and login, the photo feed, posting, comments, profiles, saved posts, Explore, search trends and notifications.
 
 ## Stack
 
@@ -16,33 +16,38 @@ React + TypeScript web UI for Jerrygram. It connects to the .NET API by default 
 
 ## Local Environment
 
-Copy the example file before running the app:
+Run these commands from `frontend-react/` using Node.js and npm (CI uses Node.js 20). For the live app, first start the [.NET API and its dependencies](../README.md).
 
 ```powershell
-Copy-Item .env.example .env
+npm ci
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+npm start
 ```
 
-Default values:
+Open [localhost:13000](http://localhost:13000). The example `.env` sets:
 
 ```env
 PORT=13000
 REACT_APP_API_URL=http://localhost:5018/api
 ```
 
-## Commands
+To use another API, set `REACT_APP_API_URL` to its base URL including `/api`, allow the web origin in the API's CORS configuration, and restart the dev server. Without this variable the client targets the .NET API at `http://localhost:5018/api`. Never put secrets in `REACT_APP_*` variables: they become part of the browser bundle.
+
+## Tests and Screenshots
+
+After `npm ci`, run the following in a separate terminal in `frontend-react/`. Install Chromium once per Playwright version.
 
 ```powershell
-npm install
-npm start
+npm run test:ci
+npm run build
+npx playwright install chromium
+npm run e2e
+npm run screenshots
 ```
 
-```powershell
-npm.cmd run test:ci
-npm.cmd run build
-npm.cmd run e2e
-```
+Playwright starts or reuses a React server at `http://127.0.0.1:13002` (`E2E_PORT`). The [browser tests](e2e/jerrygram.spec.ts) use [mock API responses](e2e/fixtures/jerrygramApi.ts) for registration, likes and search. They check the UI, not the live Kafka or Redis pipeline.
 
-The development server runs on `http://localhost:13000`.
+[Screenshot capture](scripts/capture-screenshots.mjs) builds the app in `node_modules/.cache/` and serves the build and mock data through Playwright request interception. It needs no running server, API key, Docker stack or real uploads. It refreshes seven [documentation screenshots](../docs/assets/screenshots/) using [local photos and credits](scripts/photos/README.md).
 
 ## Structure
 
@@ -68,5 +73,3 @@ e2e/
 ## Notes
 
 - `build/`, `playwright-report/`, `test-results/`, `node_modules/`, local `.env`, and dev server logs are ignored and should not be committed.
-- Screenshots for the root documentation can be refreshed with `npm run screenshots`.
-- The UI is designed around the adjusted local port set used by the Docker stack.

@@ -1,236 +1,153 @@
-import { chromium } from '@playwright/test';
-import { spawn } from 'node:child_process';
-import { mkdir } from 'node:fs/promises';
+import { chromium, expect } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const frontendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const repoRoot = path.resolve(frontendRoot, '..');
-const screenshotDir = path.join(repoRoot, 'docs', 'assets', 'screenshots');
-const port = Number(process.env.SCREENSHOT_PORT || process.env.E2E_PORT || 13002);
-const baseURL = process.env.E2E_BASE_URL || `http://127.0.0.1:${port}`;
-const apiURL = process.env.REACT_APP_API_URL || 'http://127.0.0.1:5018/api';
+const frontend = fileURLToPath(new URL('../', import.meta.url));
+const photos = path.join(frontend, 'scripts', 'photos');
+const output = path.resolve(frontend, '../docs/assets/screenshots');
+const build = path.join(frontend, 'node_modules/.cache/jerrygram-screenshots');
+const baseURL = 'http://jerrygram.test';
 
-const now = new Date('2026-05-10T00:00:00.000Z').toISOString();
-const imageDataUrl = (from, to, label) =>
-  `data:image/svg+xml,${encodeURIComponent(`
-    <svg xmlns="http://www.w3.org/2000/svg" width="900" height="900" viewBox="0 0 900 900">
-      <defs>
-        <linearGradient id="g" x1="0" x2="1" y1="0" y2="1">
-          <stop offset="0" stop-color="${from}" />
-          <stop offset="1" stop-color="${to}" />
-        </linearGradient>
-      </defs>
-      <rect width="900" height="900" fill="url(#g)" />
-      <circle cx="680" cy="210" r="96" fill="rgba(255,255,255,0.28)" />
-      <rect x="110" y="560" width="680" height="120" rx="18" fill="rgba(255,255,255,0.2)" />
-      <text x="112" y="500" fill="#fff" font-family="Arial, sans-serif" font-size="72" font-weight="700">${label}</text>
-    </svg>
-  `)}`;
-
-const currentUser = {
-  id: 'user-jerry',
-  username: 'jerry',
-  email: 'jerry@example.com',
-  profileImageUrl: '',
-  followerCount: 42,
-  followingCount: 18,
-};
-
-const posts = [
-  {
-    id: 'post-kafka',
-    caption: 'Kafka made this trend pop in real time. #kafka #realtime',
-    imageUrl: imageDataUrl('#2563eb', '#22c55e', 'Kafka trend'),
-    createdAt: now,
-    likes: 18,
-    liked: false,
-    saved: false,
-    user: {
-      id: 'user-ada',
-      username: 'ada',
-      profileImageUrl: '',
-    },
+// Compile the checked-out React UI in isolation. No port, live server or user session is needed.
+execFileSync(process.execPath, ['node_modules/react-scripts/bin/react-scripts.js', 'build'], {
+  cwd: frontend,
+  env: {
+    ...process.env,
+    BUILD_PATH: build,
+    PUBLIC_URL: '/',
+    REACT_APP_API_URL: '/api',
+    GENERATE_SOURCEMAP: 'false',
   },
-  {
-    id: 'post-coffee',
-    caption: 'A quiet build log and a warm deploy. #devlife',
-    imageUrl: imageDataUrl('#111827', '#f59e0b', 'Build log'),
-    createdAt: now,
-    likes: 9,
-    liked: true,
-    saved: true,
-    user: {
-      id: 'user-jerry',
-      username: 'jerry',
-      profileImageUrl: '',
-    },
-  },
+  stdio: 'inherit',
+});
+const manifest = JSON.parse(await readFile(path.join(build, 'asset-manifest.json'), 'utf8'));
+const files = new Set([...Object.values(manifest.files), '/manifest.json', '/favicon.ico', '/logo192.png']);
+
+const now = new Date('2026-05-10T09:42:00Z');
+const ago = minutes => new Date(now.getTime() - minutes * 60000).toISOString();
+const photo = async name => {
+  const bytes = await readFile(path.join(photos, name + '.webp'));
+  return 'data:image/webp;base64,' + bytes.toString('base64');
+};
+const jerry = {
+  id: 'user-jerry', username: 'jerry', email: 'jerry@example.com',
+  profileImageUrl: await photo('ginger'), followerCount: 42, followingCount: 18,
+};
+const ada = { id: 'user-ada', username: 'ada', profileImageUrl: await photo('sunflower') };
+const linus = { id: 'user-linus', username: 'linus', profileImageUrl: await photo('latte') };
+
+const post = async (id, user, caption, minutes, likes, liked = false, saved = false) => ({
+  id, user, caption, imageUrl: await photo(id), createdAt: ago(minutes), likes, liked, saved,
+});
+const posts = await Promise.all([
+  post('fuji', ada, 'The clouds finally lifted. #fuji #weekend', 17, 38, true, true),
+  post('shortcake', linus, 'Strawberries two ways. #cafe #weekend', 53, 24),
+  post('train', jerry, 'A window seat on the coast. #enoden #weekend', 144, 31),
+  post('coffee', jerry, 'Found a table in the shade. #coffee', 1482, 17),
+  post('canal', ada, 'The long way home. #spring', 2633, 41),
+  post('tower', jerry, 'Streetlights coming on. #tokyo', 3052, 52),
+]);
+const comments = [
+  { id: 'c1', user: linus, content: 'Was this near Fuji Station?', createdAt: ago(12) },
+  { id: 'c2', user: ada, content: 'Yes! Just a short walk from the north exit.', createdAt: ago(5) },
 ];
-
-const popularSearches = [
-  { searchTerm: 'kafka', count: 64, rank: 1, lastSearched: now, category: 'rising' },
-  { searchTerm: 'realtime', count: 37, rank: 2, lastSearched: now, category: 'rising' },
-  { searchTerm: 'blob storage', count: 24, rank: 3, lastSearched: now, category: 'stable' },
-];
-
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const canReach = async (url) => {
-  try {
-    const response = await fetch(url);
-    return response.status < 500;
-  } catch {
-    return false;
-  }
+const rankings = (category, entries) => entries.map(([searchTerm, count], i) => ({
+  searchTerm, count, rank: i + 1, category, lastSearched: now.toISOString(),
+}));
+const weekend = {
+  query: '#weekend', users: [], hashtags: ['weekend'],
+  posts: posts.filter(post => post.caption.includes('#weekend')),
+};
+const feed = { items: posts, totalCount: posts.length, page: 1, pageSize: 10 };
+const responses = {
+  '/api/users/me': jerry,
+  '/api/users/jerry': jerry,
+  '/api/posts/feed': feed,
+  '/api/posts': feed,
+  '/api/posts/fuji': posts[0],
+  '/api/posts/fuji/comments': comments,
+  '/api/explore': posts,
+  '/api/search/autocomplete': { ...weekend, posts: [] },
+  '/api/search': weekend,
+  '/api/search/popular/trending': rankings('rising', [['weekend', 32], ['fuji', 25], ['spring', 18]]),
+  '/api/search/popular': rankings('stable', [
+    ['tokyo', 95], ['coffee', 82], ['weekend', 64], ['spring', 58], ['fuji', 53],
+    ['cafe', 41], ['street photography', 37], ['enoden', 26], ['flowers', 18],
+  ]),
 };
 
-const waitForServer = async (url) => {
-  const deadline = Date.now() + 120_000;
-  while (Date.now() < deadline) {
-    if (await canReach(url)) return;
-    await delay(1_000);
-  }
-
-  throw new Error(`Timed out waiting for ${url}`);
-};
-
-const startServerIfNeeded = async () => {
-  if (await canReach(baseURL)) {
-    return undefined;
-  }
-
-  const server = spawn(process.execPath, ['./node_modules/react-scripts/bin/react-scripts.js', 'start'], {
-    cwd: frontendRoot,
-    env: {
-      ...process.env,
-      BROWSER: 'none',
-      HOST: '127.0.0.1',
-      PORT: String(port),
-      REACT_APP_API_URL: apiURL,
-    },
-    stdio: process.env.SCREENSHOT_DEBUG ? 'inherit' : 'ignore',
-  });
-
-  await waitForServer(baseURL);
-  return server;
-};
-
-const registerApiMocks = async (page) => {
-  await page.route('**/api/**', async (route) => {
-    const request = route.request();
-    const url = new URL(request.url());
-    const method = request.method().toUpperCase();
-    const routePath = url.pathname.replace(/^\/api/, '') || '/';
-    const json = async (body, status = 200) =>
-      route.fulfill({
-        status,
-        contentType: 'application/json',
-        headers: {
-          'access-control-allow-origin': '*',
-          'access-control-allow-headers': 'authorization,content-type',
-          'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
-        },
-        body: JSON.stringify(body),
-      });
-
-    if (method === 'OPTIONS') {
-      await route.fulfill({ status: 204 });
-      return;
-    }
-
-    if (method === 'POST' && (routePath === '/auth/register' || routePath === '/auth/login')) {
-      await json({ token: 'screenshot-token' });
-      return;
-    }
-
-    if (method === 'GET' && routePath === '/users/me') {
-      await json(currentUser);
-      return;
-    }
-
-    if (method === 'GET' && (routePath === '/posts/feed' || routePath === '/posts')) {
-      await json({ items: posts, totalCount: posts.length, page: 1, pageSize: 10 });
-      return;
-    }
-
-    if (method === 'GET' && routePath === '/search/popular/trending') {
-      await json(popularSearches.slice(0, 2));
-      return;
-    }
-
-    if (method === 'GET' && routePath === '/search/popular') {
-      await json(popularSearches);
-      return;
-    }
-
-    if (method === 'GET' && (routePath === '/search' || routePath === '/search/autocomplete')) {
-      await json({
-        posts: [posts[0]],
-        users: [currentUser],
-        hashtags: ['kafka', 'realtime'],
-      });
-      return;
-    }
-
-    await json({ message: `Unhandled screenshot route: ${method} ${routePath}` }, 404);
-  });
-};
-
-let server;
-let browser;
-
+const browser = await chromium.launch();
 try {
-  await mkdir(screenshotDir, { recursive: true });
-  server = await startServerIfNeeded();
-  browser = await chromium.launch();
-
-  const publicContext = await browser.newContext({
-    baseURL,
-    viewport: { width: 1440, height: 1000 },
-    deviceScaleFactor: 1,
-  });
-  const registerPage = await publicContext.newPage();
-  await registerApiMocks(registerPage);
-  await registerPage.goto('/register');
-  await registerPage.screenshot({
-    path: path.join(screenshotDir, 'jerrygram-register.png'),
-    fullPage: true,
-  });
-  await publicContext.close();
-
-  const signedInContext = await browser.newContext({
-    baseURL,
-    viewport: { width: 1440, height: 1100 },
-    deviceScaleFactor: 1,
-  });
-  await signedInContext.addInitScript(() => {
-    window.localStorage.setItem('token', 'screenshot-token');
+  const page = await browser.newPage({ baseURL, serviceWorkers: 'block', timezoneId: 'UTC' });
+  await page.clock.setFixedTime(now);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', async route => {
+    const request = route.request();
+    const { origin, pathname } = new URL(request.url());
+    if (origin === baseURL && request.method() === 'GET') {
+      if (Object.hasOwn(responses, pathname)) return route.fulfill({ json: responses[pathname] });
+      const file = request.isNavigationRequest() ? '/index.html' : pathname;
+      if (files.has(file)) return route.fulfill({ path: path.join(build, file.slice(1)) });
+    }
+    errors.push(`Unexpected request: ${request.method()} ${pathname}`);
+    await route.abort();
   });
 
-  const appPage = await signedInContext.newPage();
-  await registerApiMocks(appPage);
-  await appPage.goto('/');
-  await appPage.getByRole('heading', { name: 'Home' }).waitFor();
-  await appPage.screenshot({
-    path: path.join(screenshotDir, 'jerrygram-feed.png'),
-    fullPage: true,
-  });
+  await mkdir(output, { recursive: true });
+  const capture = async (name, width, height) => {
+    await page.setViewportSize({ width, height });
+    await page.mouse.move(0, 0);
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await Promise.all(Array.from(document.images, image => image.decode()));
+    });
+    expect(errors).toEqual([]);
+    await page.screenshot({ path: path.join(output, `jerrygram-${name}.png`), animations: 'disabled' });
+  };
 
-  await appPage.goto('/search');
-  await appPage.getByRole('button', { name: 'kafka', exact: true }).waitFor();
-  await appPage.screenshot({
-    path: path.join(screenshotDir, 'jerrygram-search.png'),
-    fullPage: true,
-  });
+  await page.goto('/register');
+  await expect(page.getByRole('heading', { name: 'Create account' })).toBeVisible();
+  await capture('register', 1440, 1000);
 
-  await signedInContext.close();
-  console.log(`Screenshots saved to ${screenshotDir}`);
+  await page.addInitScript(() => localStorage.setItem('token', 'screenshot-token'));
+  await page.goto('/');
+  const featured = page.getByRole('article').first();
+  await expect(featured.getByAltText(posts[0].caption)).toBeVisible();
+  await capture('feed', 1080, 768);
+
+  await featured.getByAltText(posts[0].caption).click();
+  await expect(page.getByText(comments[1].content)).toBeVisible();
+  await capture('detail', 1024, 670);
+
+  await page.goto('/create');
+  await page.locator('input[type=file]').setInputFiles(path.join(photos, 'matcha.jpg'));
+  const caption = page.getByPlaceholder('Write a caption...');
+  await caption.fill('A matcha break in Uji. #kyoto #matcha');
+  await caption.blur();
+  await expect(page.getByAltText('Preview')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Share' })).toBeEnabled();
+  await capture('create', 1060, 730);
+
+  await page.goto('/explore');
+  await expect(page.locator('main img')).toHaveCount(posts.length);
+  await capture('explore', 1140, 684);
+
+  await page.goto('/jerry');
+  await expect(page.getByRole('link', { name: 'Edit Profile' })).toBeVisible();
+  await expect(page.locator('main a[href^="/p/"] img')).toHaveCount(3);
+  await capture('profile', 1080, 620);
+
+  await page.goto('/search');
+  await expect(page.getByRole('heading', { name: 'Trending' })).toBeVisible();
+  const search = page.getByPlaceholder('Users, posts, or hashtags');
+  await search.fill(weekend.query);
+  await page.getByRole('button', { name: weekend.query }).click();
+  await expect(page.locator('main a[href^="/p/"] img')).toHaveCount(weekend.posts.length);
+  await capture('search', 1080, 870);
+  console.log(`Screenshots saved to ${output}`);
 } finally {
-  if (browser) {
-    await browser.close();
-  }
-  if (server) {
-    server.kill();
-  }
+  await browser.close();
 }

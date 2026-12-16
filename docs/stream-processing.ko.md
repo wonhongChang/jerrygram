@@ -1,4 +1,4 @@
-# Kafka Stream Processing
+# Kafka와 Redis로 집계하는 검색 트렌드
 
 언어: [English](stream-processing.md) | 한국어 | [日本語](stream-processing.ja.md)
 
@@ -15,7 +15,7 @@ sequenceDiagram
     participant Redis as Redis buckets
     participant ES as Elasticsearch fallback
 
-    Web->>Api: GET /api/search?query=kafka
+    Web->>Api: GET /api/search?query=coffee
     Api->>Kafka: publish SearchEvent
     Processor->>Kafka: consume SearchEvent
     Processor->>Redis: increment term total and timestamp count
@@ -39,6 +39,29 @@ sequenceDiagram
 예를 들어 UTC 14:37 기준으로 이전 구간은 `[02:37, 08:37)`, 현재 구간은 `[08:37, 14:37)`입니다. `08:36:59.999`에 발생한 이벤트는 이전 구간에만, `08:37:00.000`에 발생한 이벤트는 현재 구간에만 포함합니다. `14:37:00.000`에 발생한 이벤트는 제외합니다.
 
 두 저장소 모두 검색어 앞뒤의 공백을 제거하고 `ToLowerInvariant()`로 소문자로 변환합니다. 빈 검색어는 제외하고 대소문자 구분 없이 횟수를 합산합니다. 두 순위 모두 동점이면 검색어를 `OrdinalIgnoreCase` 기준 오름차순으로 정렬합니다. 정렬 후 `limit`을 적용하고 1부터 연속으로 순위를 매깁니다.
+
+## 어떤 검색을 세는가
+
+한 번의 검색은 사용자 한 명이나 엔터 키 입력 한 번이 아니라 기록된 요청 한 건을 뜻합니다. 일반 검색, 해시태그 검색, 자동완성 요청을 모두 셉니다. `week`에서 입력을 잠깐 멈췄다가 `weekend`를 검색하면 두 단어가 모두 순위에 들어갈 수 있습니다. `coffee`와 `#coffee`도 서로 다른 항목입니다.
+
+[이벤트 생성](../backend-dotnet/WebApi/Controllers/SearchController.cs) · [화면 요청](../frontend-react/src/pages/SearchPage.tsx)
+
+## 재검증: 1밀리초 차이로 1위가 바뀌는 경우
+
+이전에는 Redis에서 경계가 걸친 한 시간을 두 구간에 모두 더했습니다. 대체 집계는 검색량이 많은 후보를 먼저 골라 덜 검색됐어도 더 빠르게 늘어난 단어가 밀렸습니다. 지금은 두 경로의 [시간 구간](../backend-dotnet/Infrastructure/Services/SearchTrendWindow.cs)과 [순위 규칙](../backend-dotnet/Infrastructure/Services/SearchTrendRanking.cs)을 통일했습니다.
+
+2026-12-16 별도 Docker 환경에서 조회 시각을 14:37 UTC로 고정하고 응답 캐시 없이 측정했습니다. 처음에는 커피가 10회에서 11회로 1회, 산책이 2회에서 7회로 5회 늘었습니다. 이후 산책 4건은 경계 1밀리초 전에, 그다음 1건은 정확히 경계에 넣었습니다.
+
+| 누적 입력 | 추가 입력 | 산책 증가분 | 두 저장소의 급상승 1위 |
+| ---: | --- | ---: | --- |
+| 30 | 처음 상태 | 7 − 2 = +5 | 산책 |
+| 34 | 4 × `08:36:59.999` | 7 − 6 = +1 | 커피 (최근 11회 대 7회) |
+| 35 | 1 × `08:37:00.000` | 8 − 6 = +2 | 산책 |
+| 39 | 24시간 구간 양 끝 안팎에 4건 | 8 − 6 = +2 | 산책 |
+
+두 소비자가 같은 입력을 모두 처리한 뒤 네 시점에서 인기·급상승의 횟수와 순위가 일치했습니다. 이 결과는 별도 연동 실험이며 처리 속도나 실제 클러스터를 검증하는 CI 결과가 아닙니다.
+
+[경계 테스트](../backend-dotnet/Infrastructure.Tests/SearchTrendWindowTests.cs) · [대체 집계 테스트](../backend-dotnet/Infrastructure.Tests/PopularSearchServiceTests.cs) · [로컬 검증](recommendation-and-kafka.ko.md)
 
 ## Redis 모델
 
@@ -64,16 +87,18 @@ Redis에서 합계 키만 사라졌다면 남은 시각별 기록으로 전체 �
 ## 설정
 
 ```json
-"SearchTrendStreamProcessor": {
-  "Enabled": true,
-  "BootstrapServers": "localhost:19092",
-  "Topic": "search-events",
-  "ConsumerGroup": "jerrygram-search-trend-processor",
-  "ClientId": "jerrygram-search-trend-processor",
-  "AutoOffsetReset": "Earliest",
-  "PollTimeoutMs": 1000,
-  "RetentionHours": 168,
-  "BucketMinutes": 60
+{
+  "SearchTrendStreamProcessor": {
+    "Enabled": true,
+    "BootstrapServers": "localhost:19092",
+    "Topic": "search-events",
+    "ConsumerGroup": "jerrygram-search-trend-processor",
+    "ClientId": "jerrygram-search-trend-processor",
+    "AutoOffsetReset": "Earliest",
+    "PollTimeoutMs": 1000,
+    "RetentionHours": 168,
+    "BucketMinutes": 60
+  }
 }
 ```
 

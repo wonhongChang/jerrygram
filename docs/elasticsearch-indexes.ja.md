@@ -1,52 +1,51 @@
 # Elasticsearch インデックス一覧
 
-Language: [English](elasticsearch-indexes.md) | [한국어](elasticsearch-indexes.ko.md) | 日本語
+言語: [English](elasticsearch-indexes.md) | [한국어](elasticsearch-indexes.ko.md) | 日本語
 
-この文書は、ローカル Kibana/Elasticsearch UI で見えるインデックスを分類します。基準は 2026-05-10 に確認したローカルスタックです。
+既定の .NET API は、コンテンツの検索と、Redis で検索語ランキングを取得できない場合のイベント集計に Elasticsearch を使用します。投稿、アカウント、投稿とタグの関連は PostgreSQL に保存されます。新しいクラスターでは、最初の書き込みまでインデックスが存在しない場合があります。
 
-## 維持対象
+## リクエスト別の参照先
 
-| パターン / インデックス | 理由 |
+| リクエスト | 参照先と処理 |
 | --- | --- |
-| `.internal.alerts-*`, `.kibana*` | Kibana system index と alerting internal index です。通常の整理では削除しません。 |
-| `posts` | 投稿検索と探索に使う active app search index です。現在のローカル件数: `16`. |
-| `users` | ユーザー検索に使う active app search index です。現在のローカル件数: `18`. |
-| `tags` | ハッシュタグ検索に使う active app search index です。現在のローカル件数: `9`. |
-| `jerrygram-events-post-*` | 投稿 analytics の Kafka/Logstash event evidence です。現在のローカル件数は 2026-05-09 `12`、2026-05-10 `5` です。 |
-| `jerrygram-events-user-*` | ユーザー analytics の Kafka/Logstash event evidence です。現在のローカル件数は 2026-05-09 `45`、2026-05-10 `12` です。 |
-| `jerrygram-events-search-*` | 人気/トレンド検索語の Kafka/Logstash event evidence です。現在のローカル件数は 2026-05-09 `8`、2026-05-10 `8` です。 |
+| `GET /api/search?query=coffee` | `posts` でキャプションとユーザー名を検索し、`users` で入力した文字列から始まるユーザー名を探します。タグの候補は `tags` から取得します。API が投稿の公開範囲を確認します。通常の検索に失敗しても PostgreSQL で再検索はしません。 |
+| `GET /api/search?query=%23coffee` | 先頭が `#` の場合は PostgreSQL でタグに関連付けられた投稿 ID を検索し、該当する投稿を取得します。`tags` インデックスは使いません。URL では `#` を `%23` と記述します。 |
+| `GET /api/search/autocomplete?query=%23co` | キャッシュに結果がない場合、ハッシュタグでも通常の入力でも `tags` と `users` から候補を取得します。`posts` は参照せず、結果を 5 分間キャッシュします。 |
+| `GET /api/search/popular`、`GET /api/search/popular/trending` | 人気検索語ではまず結果のキャッシュを確認します。新たにランキングを取得する場合、両 API とも Redis を優先します。結果がなければ `jerrygram-events-*` からトピックまたはカテゴリーで検索イベントを選び、`@timestamp` で期間を絞って `searchTerm.keyword` を集計します。 |
+| `GET /api/explore` | Elasticsearch は使いません。未ログイン時は PostgreSQL から人気の公開投稿を取得します。ログイン時は推薦結果を優先し、結果がなければフォローしていないアカウントの人気の公開投稿を表示します。 |
 
-## 整理候補
+ハッシュタグで投稿を検索できるのに入力候補だけが出ない場合は、PostgreSQL のタグの関連付けよりも先に `tags` インデックスと入力候補のキャッシュを確認してください。関連コード：[検索](../backend-dotnet/Infrastructure/Services/SearchService.cs)、[検索語ランキング](../backend-dotnet/Infrastructure/Services/PopularSearchService.cs)、[探索](../backend-dotnet/Application/Queries/Posts/GetExplorePostsQueryHandler.cs)。
 
-| インデックス | 現在の観察 | 推奨 |
-| --- | --- | --- |
-| `jerrygram-logs-000001` | `0` documents、alias `jerrygram-logs` | Logstash log alias をデモしない場合、ローカル整理候補です。 |
-| `jerrygram-dotnet-backend-2025.07.29` | 古い .NET app log index、`1` document | 過去ログ証跡が必要な場合のみ維持し、それ以外は archive/delete できます。 |
-| `jerrygram-java-backend-2025.10.23` | 古い Java backend log index、`1` document | 古い Java log evidence が必要な場合のみ維持します。 |
-| `jerrygram-java-backend-2026.05.09` | 最近の Java backend log index、`3` documents | 任意です。Java backend を示すときは有用ですが、現在の React + .NET 実行経路には必須ではありません。 |
+## イベントとログの保持
 
-## 一部インデックスが yellow になる理由
+[Logstash](../logstash/config/logstash.conf) は Kafka の `search-events`、`post-events`、`user-events` を読み取り、それぞれ `jerrygram-events-search-*`、`jerrygram-events-post-*`、`jerrygram-events-user-*` に日別で記録します。検索イベントには入力候補のリクエストも含まれます。Redis は[別のコンシューマー](stream-processing.ja.md)が更新します。[Kafka Connect](../docker-compose.kafka-elk-extended.yml) は `--profile connect` で有効にするオプションです。ワーカーを起動しても Elasticsearch のシンクコネクターは自動登録されません。
 
-ローカル Elasticsearch は single-node 構成です。replica shard を別ノードに割り当てられないため、replica を持つインデックスは `yellow` になることがあります。ローカルでは想定内で、アプリが壊れているという意味ではありません。
+Logstash はマウントした `logs/` 配下のアプリケーションログも読み取れます。これらのログは Kafka イベントとは別に保存されます。`.kibana*` と `.internal.alerts-*` は Kibana が管理する内部インデックスです。
 
-## 便利なコマンド
+[インデックスライフサイクル管理 (ILM) のスクリプト](../infra/elasticsearch-ilm-setup.sh) は任意で、Compose は自動実行しません。このスクリプトが設定するテンプレートでは、新しく作成される `jerrygram-events-*` は 30 日、`jerrygram-dotnet-backend-*` は 90 日経過後に削除フェーズに入ります。既定の保持期間を保証するものではなく、`posts`、`users`、`tags` には適用されません。
 
-アプリ/イベントインデックス確認:
+## 読み取り専用の確認手順
+
+以下の PowerShell コマンドでは、ドキュメントの内容を取得せずにクラスターの状態、インデックスごとの件数、エイリアス、検索フィールドの情報を確認できます。`JG_ELASTICSEARCH_PORT` を変更した場合はポート番号を合わせてください。
 
 ```powershell
-Invoke-RestMethod "http://localhost:19200/_cat/indices?format=json&h=health,status,index,docs.count,store.size,creation.date.string"
+$es = "http://localhost:19200"
+Invoke-RestMethod -Method Get "$es/_cluster/health?filter_path=status,number_of_nodes,unassigned_shards"
+Invoke-RestMethod -Method Get "$es/_cat/indices?format=json&h=health,index,docs.count,pri,rep&s=index"
+Invoke-RestMethod -Method Get "$es/_cat/aliases?format=json&h=alias,index,is_write_index"
+Invoke-RestMethod -Method Get "$es/jerrygram-events-search-*/_field_caps?fields=@timestamp,searchTerm.keyword,kafka_topic,event_category"
 ```
 
-alias 確認:
+検索語を集計するには、`searchTerm.keyword` の `aggregatable` が `true` である必要があります。ローカルの単一ノード構成では、レプリカを配置する別のノードがないために `yellow` になることがあります。検索障害と判断する前にレプリカ数 (`rep`) と未割り当てのシャードを確認してください。
 
-```powershell
-Invoke-RestMethod "http://localhost:19200/_cat/aliases?format=json&h=alias,index"
-```
+## 2026 年 5 月 10 日の記録
 
-ローカル整理例です。ローカル証跡データを意図して削除する場合のみ実行してください。
+あるローカル環境で確認した過去の件数です。現在の件数やシードデータの目標値ではありません。当時のアプリ用インデックスには `posts` が 16 件、`users` が 18 件、`tags` が 9 件ありました。
 
-```powershell
-Invoke-RestMethod -Method Delete "http://localhost:19200/jerrygram-logs-000001"
-```
+| 日別インデックス | 2026-05-09 | 2026-05-10 |
+| --- | ---: | ---: |
+| `jerrygram-events-post-*` | 12 | 5 |
+| `jerrygram-events-user-*` | 45 | 12 |
+| `jerrygram-events-search-*` | 8 | 8 |
 
-通常のデモ中は `.internal.*`, `.kibana*`, `posts`, `users`, `tags`, `jerrygram-events-*` を削除しないでください。
+当時は空の `jerrygram-logs-000001` を指すエイリアス `jerrygram-logs` と、過去の .NET および Java のログもありました。いずれも検索機能の動作に必須ではありません。

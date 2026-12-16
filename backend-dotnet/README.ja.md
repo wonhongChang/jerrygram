@@ -1,79 +1,40 @@
-# Jerrygram .NET バックエンド
+# Jerrygram · ASP.NET Core
 
-Language: [English](README.md) | [한국어](README.ko.md) | 日本語
+[English](README.md) | [한국어](README.ko.md) | 日本語
 
-Jerrygram の ASP.NET Core Web API です。React Web UI がデフォルトで利用するバックエンドです。
+[React アプリ](../frontend-react/README.ja.md) が標準で使う API です。アカウント、画像のアップロード、フィード、検索を処理し、バックグラウンドで検索語を集計します。Java 版は別実装のため同時に起動する必要はありません。
 
-## 技術スタック
+## リポジトリのルートから起動
 
-- .NET 8
-- ASP.NET Core Web API
-- Entity Framework Core
-- PostgreSQL
-- Redis キャッシュとインメモリ fallback
-- Elasticsearch 検索
-- Kafka イベント発行
-- Azure 互換 Blob Storage 対応
-- xUnit テスト
-
-## プロジェクト構成
-
-```text
-backend-dotnet/
-|- Application/            commands, queries, DTOs, interfaces
-|- Domain/                 entities, constants, value objects
-|- Persistence/            EF Core DbContext, migrations, repositories
-|- Infrastructure/         auth, cache, blob, search, Kafka, recommendation clients
-|- WebApi/                 controllers, middleware, validators, startup
-|- Domain.Tests/           domain behavior tests
-|- Infrastructure.Tests/   infrastructure query tests
-\- Jerrygram/              Visual Studio solution
-```
-
-## ローカル設定
-
-実行前にサンプル設定をコピーします。
+.NET 8 SDK と Docker Compose v2 が必要です。[ローカル設定](../docs/env-and-secrets.ja.md) スクリプトは `WebApi/appsettings.json` がない場合だけテンプレートから作成し、署名キーを生成します。既存の設定は Compose の接続先と照合してください。
 
 ```powershell
-Copy-Item WebApi/appsettings.example.json WebApi/appsettings.json
+./infra/setup-local.ps1
+docker compose -f docker-compose.yml -f docker-compose.kafka-elk-extended.yml up -d --build --wait --wait-timeout 240
+dotnet run --project backend-dotnet/WebApi/WebApi.csproj --launch-profile http
 ```
 
-チェックイン済みの Docker 設定は、ルートの compose ファイルで調整したローカルポートを使います。
+`http` プロファイルは Development で [Swagger](http://localhost:5018/swagger) を有効にし、起動時に EF Core のマイグレーションを実行します。他の環境では自動適用を既定で無効にしています。変更する場合は `Database__ApplyMigrationsOnStartup` を明示します。最初のマイグレーションにはサンプル投稿がありますが、[デモアカウント3件](../infra/seed/README.ja.md) は別途作成します。
 
-## コマンド
+## リクエストを追う
 
-リポジトリルートから実行します。
+| リクエスト | 実装と動作 |
+| --- | --- |
+| `POST /api/auth/register`, `POST /api/auth/login` | [AuthController](WebApi/Controllers/AuthController.cs) · 以降のリクエストで使う JWT を発行します。 |
+| `POST /api/posts` | [CreatePostCommandHandler](Application/Commands/Posts/CreatePostCommandHandler.cs) · 画像のアップロード、投稿の保存、検索インデックスの更新、キャッシュの無効化を行います。 |
+| `GET /api/posts/feed` | [PostRepository](Persistence/Repositories/PostRepository.cs) · 投稿者、公開範囲、フォロー関係で絞り込みます。 |
+| `GET /api/explore` | [GetExplorePostsQueryHandler](Application/Queries/Posts/GetExplorePostsQueryHandler.cs) · ログイン中は Node.js に推薦を依頼し、結果が空なら人気投稿を返します。 |
+| `GET /api/search?query=%23coffee` | [SearchService](Infrastructure/Services/SearchService.cs) · ハッシュタグは PostgreSQL、通常のテキストは Elasticsearch で探します。 |
+| `GET /api/search/popular`, `GET /api/search/popular/trending` | [PopularSearchService](Infrastructure/Services/PopularSearchService.cs) · Redis の集計が空または取得できない場合に検索イベントを再集計します。 |
+
+[各層の役割・キャッシュ・障害時の動作](../docs/backend-architecture.ja.md) · [ランキングの計算](../docs/stream-processing.ja.md)
+
+## ビルドとテスト
 
 ```powershell
-dotnet restore backend-dotnet/WebApi/WebApi.csproj
-dotnet build backend-dotnet/WebApi/WebApi.csproj --configuration Release
-dotnet test backend-dotnet/Domain.Tests/Domain.Tests.csproj --configuration Release
-dotnet test backend-dotnet/Infrastructure.Tests/Infrastructure.Tests.csproj --configuration Release
+dotnet build backend-dotnet/WebApi/WebApi.csproj -c Release
+dotnet test backend-dotnet/Domain.Tests/Domain.Tests.csproj -c Release
+dotnet test backend-dotnet/Infrastructure.Tests/Infrastructure.Tests.csproj -c Release
 ```
 
-API 起動:
-
-```powershell
-dotnet run --project backend-dotnet/WebApi/WebApi.csproj --urls http://localhost:5018
-```
-
-## API 領域
-
-- `POST /api/auth/register`
-- `POST /api/auth/login`
-- `GET /api/posts`
-- `POST /api/posts`
-- `GET /api/posts/feed`
-- `GET /api/explore`
-- `GET /api/search`
-- `GET /api/search/popular`
-- `GET /api/search/popular/trending`
-- `GET /api/users/me`
-- `GET /api/users/{username}`
-- `GET /api/notifications`
-
-## メモ
-
-- `bin/`, `obj/`, `*.user`, ローカル `appsettings.json`, `appsettings.Development.json` は ignore 対象で、コミットしません。
-- `appsettings.example.json` は共有ローカルテンプレートです。
-- Kafka イベントは API から発行され、ローカル analytics パイプラインを通じて Elasticsearch に保存されます。
+テストは Docker を起動せず、ドメインのルール、集計期間の境界、Elasticsearch の模擬応答を確認します。実サービスとの連携には[データ投入と検証スクリプト](../infra/seed/README.ja.md)を使います。

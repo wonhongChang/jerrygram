@@ -2,82 +2,63 @@
 
 Language: English | [한국어](backend-architecture.ko.md) | [日本語](backend-architecture.ja.md)
 
-This document explains the active `backend-dotnet` architecture used by the current web UI. The Java/Spring backend remains in the repository as an alternate implementation, but the verified runtime path is the ASP.NET Core Web API.
+React calls the [ASP.NET Core API](../backend-dotnet/README.md) over HTTP. The [Spring Boot API](../backend-java/README.md) is an alternative, not a second step in each request.
 
-![Jerrygram backend architecture](assets/backend-architecture.svg)
+![React calls ASP.NET Core. The API and Node.js recommendation service share PostgreSQL and Redis.](assets/photo-app.svg)
 
-## Summary
+Both diagrams show the same ASP.NET Core process. The first follows requests from the browser. The second follows the data, from event publication to a ranking on the Search page. Kafka UI inspects topics; Kibana reads the event indices.
 
-Requests flow from `WebApi` to `Application` and `Domain`. Storage and external systems are handled by `Persistence` and `Infrastructure`. Write operations such as creating, updating, and deleting posts update PostgreSQL, Blob Storage, Elasticsearch, Redis cache, and the Kafka event pipeline.
+## Where the code lives
 
-## Layer Responsibilities
-
-| Layer | Responsibility | Main files |
-| --- | --- | --- |
-| `WebApi` | HTTP entrypoint, auth, validation, middleware, DI | `Controllers`, `Middleware`, `ServiceExtensions.cs` |
-| `Application` | CQRS handlers, DTOs, service interfaces, events | `Commands`, `Queries`, `Interfaces`, `Events` |
-| `Domain` | Core entities, enums, value objects | `User`, `Post`, `Comment`, `PostCaption`, `PostVisibility` |
-| `Persistence` | EF Core DbContext, repositories, migrations | `AppDbContext`, `Repositories` |
-| `Infrastructure` | Redis, Kafka, Elasticsearch, Blob, JWT, recommendation client | `Services` |
-
-## Main Flows
-
-### Create Or Update Post
-
-1. `PostController` receives a multipart/form-data request.
-2. Web API request DTOs convert `IFormFile` into `Application.Common.UploadFile`.
-3. Command handlers update the domain model.
-4. `BlobService` stores the image and returns the public image URL.
-5. EF Core repositories persist the data to PostgreSQL.
-6. `ElasticService` indexes the searchable `posts` document.
-7. Redis cache entries are invalidated by prefix.
-8. Controllers enqueue events through `IEventPublisher`.
-9. `KafkaEventDispatchService` publishes queued events to Kafka in the background.
-
-### Read Feed
-
-The feed includes the current user's own posts and followed-user posts. Own posts can use any visibility. Followed-user posts are limited to `Public` and `FollowersOnly`. `Private` posts are never exposed in another user's feed.
-
-### Search And Popular Search
-
-Search requests return Elasticsearch results and enqueue `SearchEvent` records. Kafka, Logstash, and Elasticsearch store those events under `jerrygram-events-search-YYYY.MM.DD`. `PopularSearchService` aggregates `searchTerm.keyword` from `jerrygram-events-*` and compares the latest six-hour window with the previous six-hour window for trending terms.
-
-The active search trend path also includes `SearchTrendStreamProcessor`. It consumes Kafka `search-events`, updates Redis sorted-set buckets, and lets `PopularSearchService` read the Redis trend model first. Elasticsearch aggregation remains the fallback and audit trail.
-
-## Event Pipeline
-
-| Topic | Producer | Consumer | Purpose |
-| --- | --- | --- | --- |
-| `post-events` | .NET API | Logstash / Elasticsearch | Post create, like, comment, delete analytics |
-| `user-events` | .NET API | Logstash / Elasticsearch | Register, login, follow, profile-view analytics |
-| `search-events` | .NET API | Logstash / Elasticsearch | Popular and trending search analytics |
-| `search-events` | .NET API | `SearchTrendStreamProcessor` / Redis | Near-real-time popular and trending search read model |
-
-The controller does not wait on Kafka directly. `IEventPublisher` writes to a bounded channel, and a hosted service dispatches through `IEventService`. This keeps request latency and event delivery failure separate.
-
-## Model Coverage
-
-| Entity | Current coverage |
+| Project | Responsibility |
 | --- | --- |
-| `User` | username, email, password hash, profile image, created time, relations |
-| `Post` | image URL, caption, visibility, author, comments, likes, saves, tags |
-| `Comment` | content, author, post, created time |
-| `Notification` | recipient, actor, type, post, message, read flag |
-| Join models | follow, like, save, post-tag |
+| [WebApi](../backend-dotnet/WebApi/) | Controllers, JWT authentication, validation, middleware and dependency injection |
+| [Application](../backend-dotnet/Application/) | Command and query handlers, DTOs, events and interfaces |
+| [Domain](../backend-dotnet/Domain/) | Entities and rules such as `PostCaption` and `PostVisibility` |
+| [Persistence](../backend-dotnet/Persistence/) | EF Core repositories, PostgreSQL schema and migrations |
+| [Infrastructure](../backend-dotnet/Infrastructure/Services/) | Blob, cache, Elasticsearch, Kafka, search rankings and recommendation client |
 
-Recommended future fields include `UpdatedAt`, `DeletedAt`, `RowVersion`, `DisplayName`, `Bio`, `EmailVerifiedAt`, media metadata, moderation status, nested comments, and explicit recommendation interaction weights.
+## Request paths
 
-## Operational Notes
+- **Create a post.** For `POST /api/posts`, the API converts a multipart upload to `UploadFile`. The [handler](../backend-dotnet/Application/Commands/Posts/CreatePostCommandHandler.cs) uploads the image, processes hashtags, saves the post in PostgreSQL, then attempts to index the post and invalidate caches. The controller queues a creation event. Deletion also queues an event; editing does not.
+- **Read the feed.** `GET /api/posts/feed` queries PostgreSQL directly. It includes the viewer's own posts at every visibility level and only `Public` or `FollowersOnly` posts from followed accounts. **Private post visibility does not secure a public image URL.** [BlobService](../backend-dotnet/Infrastructure/Services/BlobService.cs) requests public blob access when creating containers.
+- **Search.** `GET /api/search?query=coffee` uses Elasticsearch. A leading `#` selects PostgreSQL tag relationships instead. Autocomplete uses Elasticsearch for both forms on cache misses. See the [index guide](elasticsearch-indexes.md).
+- **Explore.** `GET /api/explore` returns popular public posts from PostgreSQL to guests. For signed-in users, Node.js ranks captioned public posts by embedding similarity when an OpenAI key and liked captions are available. Otherwise it returns recent candidates without personalization. An empty response, timeout or service failure sends the .NET handler back to popular public posts from accounts the viewer does not follow. See [recommendations](recommendation-and-kafka.md).
 
-- Development can auto-apply EF migrations at startup.
-- Production should run migrations separately from application startup.
-- Runtime secrets should stay in local config or secret stores, not committed config.
-- Elasticsearch documents are deleted when posts are deleted.
-- If Kafka/ELK is unavailable, the API can keep core behavior through the no-op event service path.
+Blob operations, database commits, indexing and event delivery are **not one transaction**. An upload failure can stop creation; a later database failure can leave an uploaded image. A failed post index update or removal can leave search results stale after a successful database write.
 
-## Verification
+## Cache behavior
 
-```powershell
-$out = Join-Path $env:TEMP 'jerrygram-build-check-webapi'
-dotnet build backend-dotnet/WebApi/WebApi.csproj -o $out
-```
+[HybridCacheService](../backend-dotnet/Infrastructure/Services/HybridCacheService.cs) writes to Redis and process memory when enabled. Reads try Redis first, then local memory on a miss or error. A miss in both runs the underlying query. `Cache:UseRedis=false` selects memory only for this cache, not for the separate trend data.
+
+| Cached result | Maximum lifetime |
+| --- | --- |
+| Public and saved post pages | 15 minutes |
+| Post details per viewer | 30 minutes |
+| Autocomplete | 5 minutes |
+| Nonempty popular searches | 1 minute from Redis rankings, 5 minutes from Elasticsearch |
+| Home feed, Explore and trending searches | No result cache in these .NET handlers |
+
+The example settings also expire inactive entries after five minutes. Writes such as likes and edits invalidate related detail and list keys by pattern. Failed invalidation or a different API process's local cache can leave stale entries until expiry.
+
+## Events and rankings
+
+![A .NET worker counts Kafka search events in Redis. Logstash indexes the events in Elasticsearch so the API can recalculate the rankings if Redis is unavailable.](assets/search-events.svg)
+
+[QueuedEventPublisher](../backend-dotnet/Infrastructure/Services/QueuedEventPublisher.cs) buffers up to 1,000 events in memory and drops the oldest when full. A background worker publishes to Kafka. HTTP success does not confirm delivery: shutdown or broker failures can lose events. `Kafka:EnableEventPublishing=false` selects `NoOpEventService` at startup and disables the trend consumer. A broker outage does not switch modes.
+
+- Logstash sends post, user and search events to Elasticsearch. Kafka Connect is optional (`--profile connect`) and does not register a sink automatically.
+- When enabled, `SearchTrendStreamProcessor` also consumes `search-events`. Redis sorted sets store per-term bucket totals; companion `:times` hashes let the reader split buckets at millisecond boundaries. Empty rankings or Redis read failures trigger Elasticsearch aggregation. [Search trends](stream-processing.md) explains the two consecutive six-hour windows and delivery limits.
+
+## Startup
+
+[Startup configuration](../backend-dotnet/WebApi/Extensions/ServiceExtensions.cs) applies EF Core migrations by default only in `Development`. `Database:ApplyMigrationsOnStartup` overrides that default. [Demo seeding](../infra/seed/README.md) is separate. See [environment settings](env-and-secrets.md) for local configuration.
+
+<details>
+<summary>Diagram sources and earlier designs</summary>
+
+Run `node scripts/render-architecture.mjs` in `frontend-react` after `npm ci`. The [renderer](../frontend-react/scripts/render-architecture.mjs) uses Simple Icons from `react-icons`.
+
+Earlier [system](assets/jerrygram-architecture.png) and [backend](assets/backend-architecture.svg) sketches are for reference only. Their arrows do not describe the current data paths.
+
+</details>
