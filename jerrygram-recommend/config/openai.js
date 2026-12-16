@@ -1,15 +1,11 @@
-import OpenAI from "openai";
+import OpenAI from 'openai';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
-if (!process.env.OPENAI_API_KEY) {
-  throw new Error('OPENAI_API_KEY is required');
-}
-
-export const openai = new OpenAI({ 
-  apiKey: process.env.OPENAI_API_KEY 
-});
+const apiKey = process.env.OPENAI_API_KEY?.trim();
+export const openai = apiKey ? new OpenAI({ apiKey }) : null;
+export const recommendationMode = openai ? 'personalized' : 'recent';
 
 export const EMBEDDING_CONFIG = {
   model: 'text-embedding-3-small',

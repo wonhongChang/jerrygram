@@ -14,7 +14,7 @@ export async function getLikedCaptionsByUserId(userId) {
 
   const client = await pool.connect();
   try {
-    logger.info(`Fetching liked captions for user: ${userId}`);
+    logger.info('Fetching recent liked captions');
     
     const result = await client.query(
       `SELECT p."Caption"
@@ -27,11 +27,11 @@ export async function getLikedCaptionsByUserId(userId) {
     );
     
     const captions = result.rows.map(row => row.Caption).filter(Boolean);
-    logger.info(`Found ${captions.length} liked captions for user: ${userId}`);
+    logger.info(`Found ${captions.length} liked captions`);
     
     return captions;
   } catch (error) {
-    logger.error(`Failed to fetch liked captions for user: ${userId}`, error);
+    logger.error('Failed to fetch liked captions');
     throw error;
   } finally {
     client.release();
@@ -63,7 +63,7 @@ export async function getCandidatePostsFromDb() {
     
     return posts;
   } catch (error) {
-    logger.error('Failed to fetch candidate posts', error);
+    logger.error('Failed to fetch candidate posts');
     throw error;
   } finally {
     client.release();

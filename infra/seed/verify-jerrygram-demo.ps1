@@ -4,7 +4,8 @@ param(
     [string]$ElasticsearchUrl = "http://localhost:19200",
     [string]$SeedDataPath = (Join-Path $PSScriptRoot "seed-data.json"),
     [string]$CollisionSuffix = "_seed",
-    [string]$OutputPath
+    [string]$OutputPath,
+    [string]$KafkaContainer = "jg-kafka"
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,15 +42,17 @@ function Invoke-Json {
     return Invoke-RestMethod @params
 }
 
-function Get-KafkaTopicCount {
+function Get-KafkaEndOffset {
     param([string]$Topic)
 
     try {
-        $output = docker exec jg-kafka kafka-run-class kafka.tools.GetOffsetShell --broker-list kafka:29092 --topic $Topic --time -1 2>$null
-        $total = 0
+        $output = docker exec $KafkaContainer kafka-get-offsets --bootstrap-server kafka:29092 --topic $Topic --time -1 2>$null
+        if ($LASTEXITCODE -ne 0) { return $null }
+        # Missing or unreadable offsets are unknown, not a verified zero.
+        $total = $null
         foreach ($line in $output) {
             $parts = [string]$line -split ":"
-            if ($parts.Length -ge 3) {
+            if ($parts.Length -eq 3 -and $parts[0] -eq $Topic -and $parts[2] -match '^[0-9]+$') {
                 $total += [int64]$parts[2]
             }
         }
@@ -162,9 +165,9 @@ catch {
 }
 
 $kafkaCounts = [ordered]@{
-    "search-events" = Get-KafkaTopicCount -Topic "search-events"
-    "post-events" = Get-KafkaTopicCount -Topic "post-events"
-    "user-events" = Get-KafkaTopicCount -Topic "user-events"
+    "search-events" = Get-KafkaEndOffset -Topic "search-events"
+    "post-events" = Get-KafkaEndOffset -Topic "post-events"
+    "user-events" = Get-KafkaEndOffset -Topic "user-events"
 }
 
 $summary = [ordered]@{

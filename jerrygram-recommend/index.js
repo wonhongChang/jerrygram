@@ -1,5 +1,6 @@
 import express from 'express';
 import { APP_CONFIG } from './config/app.js';
+import { recommendationMode } from './config/openai.js';
 import { corsMiddleware } from './middleware/cors.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { requestLogger, logger } from './middleware/logger.js';
@@ -25,25 +26,17 @@ app.use(errorHandler);
 
 async function startServer() {
   try {
-    if (APP_CONFIG.redis.enabled) {
-      try {
-        await redisClient.connect();
-        logger.info('Redis cache enabled and connected');
-      } catch (error) {
-        logger.warn('Redis connection failed, using memory cache only:', error);
-      }
-    } else {
-      logger.info('Redis cache disabled, using memory cache only');
-    }
+    await redisClient.connect();
 
     app.listen(APP_CONFIG.port, () => {
       logger.info(`Recommendation service running on port ${APP_CONFIG.port}`);
-      logger.info(`Environment: ${APP_CONFIG.nodeEnv}`);
-      logger.info(`Cache enabled: ${APP_CONFIG.enableCache}`);
-      logger.info(`Redis enabled: ${APP_CONFIG.redis.enabled}`);
+      logger.info(recommendationMode === 'recent'
+        ? 'OpenAI not configured; serving recent public posts without personalization'
+        : 'Personalized recommendations configured; serving recent posts for users without liked captions');
+      logger.info(`Embedding cache enabled: ${APP_CONFIG.enableCache}; Redis ready: ${redisClient.isReady()}`);
     });
-  } catch (error) {
-    logger.error('Failed to start server:', error);
+  } catch {
+    logger.error('Failed to start recommendation service');
     process.exit(1);
   }
 }

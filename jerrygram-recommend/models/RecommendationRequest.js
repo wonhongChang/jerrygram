@@ -1,7 +1,8 @@
 import { ValidationError } from './ValidationError.js';
+import { APP_CONFIG } from '../config/app.js';
 
 export class RecommendationRequest {
-  constructor({ userId, limit = 10 }) {
+  constructor({ userId, limit = APP_CONFIG.maxRecommendations }) {
     this.userId = userId;
     this.limit = Math.min(limit, 50); // Cap at 50
   }
@@ -9,7 +10,7 @@ export class RecommendationRequest {
   static fromQuery(query) {
     return new RecommendationRequest({
       userId: query.userId,
-      limit: parseInt(query.limit) || 10
+      limit: query.limit === undefined ? undefined : Number(query.limit)
     });
   }
 
@@ -22,7 +23,11 @@ export class RecommendationRequest {
       throw new ValidationError('userId must be a string');
     }
 
-    if (this.limit < 1) {
+    if (!this.userId.trim()) {
+      throw new ValidationError('userId cannot be empty');
+    }
+
+    if (!Number.isInteger(this.limit) || this.limit < 1) {
       throw new ValidationError('limit must be at least 1');
     }
 

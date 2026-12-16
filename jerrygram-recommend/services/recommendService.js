@@ -42,8 +42,8 @@ export async function recommendPosts(userCaptions, postCandidates, limit = APP_C
             // Create new post with score
             const scoredPost = { ...post, score };
             return scoredPost;
-          } catch (error) {
-            logger.warn(`Failed to score post ${post.id}:`, error.message);
+          } catch {
+            logger.warn('Could not score a candidate; using score 0');
             return { ...post, score: 0 };
           }
         })
@@ -61,7 +61,7 @@ export async function recommendPosts(userCaptions, postCandidates, limit = APP_C
     return recommendations;
     
   } catch (error) {
-    logger.error('Failed to generate recommendations', error);
+    logger.error('Failed to generate recommendations');
     throw error;
   }
 }

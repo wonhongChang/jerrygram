@@ -13,9 +13,8 @@ const pool = new Pool({
   connectionTimeoutMillis: 2000,
 });
 
-pool.on('error', (err) => {
-  console.error('Unexpected error on idle client', err);
-  process.exit(-1);
+pool.on('error', () => {
+  console.error('An idle PostgreSQL connection failed');
 });
 
 export { pool };

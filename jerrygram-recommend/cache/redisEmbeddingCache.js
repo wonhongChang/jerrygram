@@ -19,16 +19,13 @@ class RedisEmbeddingCache {
       const key = this.generateKey(text);
       const cached = await redisClient.getClient().get(key);
       
-      if (!cached) {
-        logger.debug('Redis cache miss for embedding');
-        return null;
-      }
+      if (!cached) return null;
 
       const parsed = JSON.parse(cached);
       logger.info('Redis cache hit for embedding');
       return parsed.embedding;
-    } catch (error) {
-      logger.error('Error getting embedding from Redis cache:', error);
+    } catch {
+      logger.warn('Redis cache read failed; using memory cache');
       return null;
     }
   }
@@ -52,8 +49,8 @@ class RedisEmbeddingCache {
       );
       
       logger.info('Embedding cached in Redis');
-    } catch (error) {
-      logger.error('Error setting embedding in Redis cache:', error);
+    } catch {
+      logger.warn('Redis cache write failed; keeping embedding in memory');
     }
   }
 
@@ -65,7 +62,7 @@ class RedisEmbeddingCache {
     try {
       const pattern = `${this.keyPrefix}*`;
       
-      let cursor = 0;
+      let cursor = '0';
       let deletedCount = 0;
       
       do {
@@ -81,11 +78,11 @@ class RedisEmbeddingCache {
           await redisClient.getClient().del(keys);
           deletedCount += keys.length;
         }
-      } while (cursor !== 0);
+      } while (cursor !== '0');
       
       logger.info(`Cleared ${deletedCount} embedding cache entries from Redis`);
-    } catch (error) {
-      logger.error('Error clearing Redis embedding cache:', error);
+    } catch {
+      logger.warn('Could not clear Redis embedding cache');
     }
   }
 
@@ -96,7 +93,7 @@ class RedisEmbeddingCache {
 
     try {
       const pattern = `${this.keyPrefix}*`;
-      let cursor = 0;
+      let cursor = '0';
       let keyCount = 0;
       
       do {
@@ -107,7 +104,7 @@ class RedisEmbeddingCache {
         
         cursor = reply.cursor;
         keyCount += reply.keys.length;
-      } while (cursor !== 0);
+      } while (cursor !== '0');
       
       const info = await redisClient.getClient().memoryUsage('temp_key').catch(() => 0);
       
@@ -115,8 +112,8 @@ class RedisEmbeddingCache {
         size: keyCount,
         memory: info || 0
       };
-    } catch (error) {
-      logger.error('Error getting Redis cache stats:', error);
+    } catch {
+      logger.warn('Could not get Redis cache statistics');
       return { size: 0, memory: 0 };
     }
   }

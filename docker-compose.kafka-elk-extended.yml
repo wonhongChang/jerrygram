@@ -120,6 +120,8 @@ services:
     restart: unless-stopped
 
   kafka-connect:
+    # Logstash is the default sink. Start Connect only for separate connector experiments.
+    profiles: ["connect"]
     image: confluentinc/cp-kafka-connect:7.6.0
     container_name: jg-kafka-connect
     depends_on:

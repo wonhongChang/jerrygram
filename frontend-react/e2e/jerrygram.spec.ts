@@ -16,7 +16,7 @@ test('registers a user and lands on the personalized feed', async ({ page }) => 
   await expect(page.getByText(demoPosts[0].caption)).toBeVisible();
 });
 
-test('loads the feed and sends post interaction events', async ({ page }) => {
+test('sends a like request from the feed to the mocked API', async ({ page }) => {
   const calls = await mockJerrygramApi(page);
   await signInForE2E(page);
   await page.goto('/');
@@ -28,7 +28,7 @@ test('loads the feed and sends post interaction events', async ({ page }) => {
   await expect.poll(() => calls.likePosts).toBe(1);
 });
 
-test('renders Kafka-backed search trends and results', async ({ page }) => {
+test('renders search trends, autocomplete and results from the mocked API', async ({ page }) => {
   await mockJerrygramApi(page);
   await signInForE2E(page);
   await page.goto('/search');

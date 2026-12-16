@@ -1,6 +1,4 @@
 export const errorHandler = (err, req, res, next) => {
-  console.error('[error]', err);
-
   if (err.code === 'ECONNREFUSED') {
     return res.status(503).json({
       error: 'Database connection failed',
@@ -32,7 +30,7 @@ export const errorHandler = (err, req, res, next) => {
 
   return res.status(500).json({
     error: 'Internal server error',
-    message: process.env.NODE_ENV === 'development' ? err.message : 'Something went wrong'
+    message: 'Something went wrong'
   });
 };
 

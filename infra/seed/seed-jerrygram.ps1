@@ -3,7 +3,8 @@ param(
     [string]$SeedDataPath = (Join-Path $PSScriptRoot "seed-data.json"),
     [string]$CollisionSuffix = "_seed",
     [switch]$SkipPosts,
-    [switch]$SkipInteractions
+    [switch]$SkipInteractions,
+    [switch]$SkipSearches
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,23 +39,6 @@ function Invoke-Json {
     }
 
     return Invoke-RestMethod @params
-}
-
-function Invoke-OptionalJson {
-    param(
-        [string]$Method,
-        [string]$Path,
-        [object]$Body,
-        [string]$Token
-    )
-
-    try {
-        return Invoke-Json -Method $Method -Path $Path -Body $Body -Token $Token
-    }
-    catch {
-        Write-Host "skip: $Method $Path ($($_.Exception.Message))"
-        return $null
-    }
 }
 
 function Invoke-MultipartPost {
@@ -233,38 +217,33 @@ if (-not (Test-Path -LiteralPath $SeedDataPath)) {
 
 $seed = Get-Content -Raw -LiteralPath $SeedDataPath | ConvertFrom-Json
 $users = @{}
-$posts = @{}
 
 foreach ($user in $seed.users) {
     $session = Ensure-User -User $user
     $users[$user.username] = $session
 }
 
-$existingPosts = Get-PagedItems -Path "posts?page=1&pageSize=200"
-
 if (-not $SkipPosts) {
+    $existingPosts = Get-PagedItems -Path "posts?page=1&pageSize=200"
     foreach ($post in $seed.posts) {
-        $existing = $existingPosts | Where-Object { $_.caption -eq $post.caption } | Select-Object -First 1
+        $author = $users[$post.author]
+        if (-not $author) { throw "Missing seed author: $($post.author)" }
+        $existing = $existingPosts | Where-Object {
+            $_.user.id -eq $author.id -and $_.caption -eq $post.caption
+        } | Select-Object -First 1
         if ($existing) {
             Write-Host "post exists: $($post.caption)"
-            $posts[$post.caption] = $existing
-            continue
-        }
-
-        $author = $users[$post.author]
-        if (-not $author) {
-            Write-Host "skip post, missing author: $($post.author)"
             continue
         }
 
         $imagePath = Join-Path $PSScriptRoot $post.image
-        $created = Invoke-MultipartPost -Path "posts" -Fields @{
+        if (-not (Test-Path -LiteralPath $imagePath)) { throw "Missing seed image: $imagePath" }
+        Invoke-MultipartPost -Path "posts" -Fields @{
             Caption = $post.caption
             Visibility = (Get-VisibilityValue -Visibility $post.visibility)
-        } -FileField "Image" -FilePath $imagePath -Token $author.token
+        } -FileField "Image" -FilePath $imagePath -Token $author.token | Out-Null
 
         Write-Host "created post: $($post.caption)"
-        $posts[$post.caption] = $created
     }
 }
 
@@ -273,16 +252,20 @@ if (-not $SkipInteractions) {
         $follower = $users[$relationship.follower]
         $following = $users[$relationship.following]
         if ($follower -and $following) {
-            Invoke-OptionalJson -Method Post -Path "users/$($following.id)/follow" -Body $null -Token $follower.token | Out-Null
+            $current = Invoke-Json -Method Get -Path "users/$($follower.id)/followings" -Token $follower.token
+            if ($current.id -notcontains $following.id) {
+                Invoke-Json -Method Post -Path "users/$($following.id)/follow" -Token $follower.token | Out-Null
+            }
         }
     }
 
+    $seedAuthorIds = @($users.Values | ForEach-Object { $_.id })
     $allPosts = Get-PagedItems -Path "posts?page=1&pageSize=200"
 
     foreach ($interaction in $seed.interactions) {
         $actor = $users[$interaction.user]
         $target = $allPosts | Where-Object {
-            $_.caption -like "*$($interaction.postCaptionContains)*"
+            $_.user.id -in $seedAuthorIds -and $_.caption -like "*$($interaction.postCaptionContains)*"
         } | Select-Object -First 1
 
         if (-not $actor -or -not $target) {
@@ -290,18 +273,23 @@ if (-not $SkipInteractions) {
             continue
         }
 
-        if ($interaction.type -eq "like") {
-            Invoke-OptionalJson -Method Post -Path "posts/$($target.id)/like" -Body $null -Token $actor.token | Out-Null
+        $state = Invoke-Json -Method Get -Path "posts/$($target.id)" -Token $actor.token
+        if ($interaction.type -eq "like" -and -not $state.liked) {
+            Invoke-Json -Method Post -Path "posts/$($target.id)/like" -Token $actor.token | Out-Null
         }
-        elseif ($interaction.type -eq "save") {
-            Invoke-OptionalJson -Method Post -Path "posts/$($target.id)/save" -Body $null -Token $actor.token | Out-Null
+        elseif ($interaction.type -eq "save" -and -not $state.saved) {
+            Invoke-Json -Method Post -Path "posts/$($target.id)/save" -Token $actor.token | Out-Null
         }
     }
+}
 
+$searchesRequested = 0
+if (-not $SkipInteractions -and -not $SkipSearches) {
     $searchToken = $users["jerry"].token
     foreach ($term in $seed.searches) {
         $encoded = [System.Uri]::EscapeDataString([string]$term)
-        Invoke-OptionalJson -Method Get -Path "search?query=$encoded" -Body $null -Token $searchToken | Out-Null
+        $searchesRequested++
+        Invoke-Json -Method Get -Path "search?query=$encoded" -Token $searchToken | Out-Null
     }
 }
 
@@ -309,4 +297,4 @@ Write-Host ""
 Write-Host "Seed complete."
 Write-Host "Users: $($users.Count)"
 Write-Host "Post definitions: $($seed.posts.Count)"
-Write-Host "Search events requested: $($seed.searches.Count)"
+Write-Host "Search requests attempted: $searchesRequested"

@@ -15,6 +15,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validate local Compose configuration including optional Connect
+        run: docker compose --env-file .env.example -f docker-compose.yml -f docker-compose.kafka-elk-extended.yml --profile connect config --quiet
+
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
         with:
@@ -75,7 +78,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Lint placeholder
+      - name: Check JavaScript syntax
         run: npm run lint
 
       - name: Unit tests
@@ -83,7 +86,8 @@ jobs:
 
   frontend:
     name: React frontend
-    runs-on: ubuntu-latest
+    # The pinned Playwright version has no Chromium build for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: frontend-react

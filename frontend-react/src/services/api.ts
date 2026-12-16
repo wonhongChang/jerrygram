@@ -1,6 +1,6 @@
 import axios from 'axios';
 
-export const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:8080/api';
+export const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:5018/api';
 export const IS_SPRING_API = /:8080\/api\/?$/i.test(API_BASE_URL);
 
 export const getPaginationParams = (page: number, pageSize: number) => ({

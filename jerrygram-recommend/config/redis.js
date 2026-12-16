@@ -1,64 +1,36 @@
 import { createClient } from 'redis';
+import { APP_CONFIG } from './app.js';
 import { logger } from '../middleware/logger.js';
 
+export function createRedisClient() {
+  const { url, password } = APP_CONFIG.redis;
+  return createClient({
+    url,
+    password,
+    disableOfflineQueue: true,
+    socket: {
+      connectTimeout: 1000,
+      reconnectStrategy: retries => retries < 3 ? (retries + 1) * 100 : false
+    }
+  });
+}
+
 class RedisClient {
-  constructor() {
-    this.client = null;
-    this.isConnected = false;
-    this.retryCount = 0;
-    this.maxRetries = 3;
-  }
-
   async connect() {
-    const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-
-    logger.info(`Connecting to Redis: ${redisUrl}`);
-
+    if (!APP_CONFIG.redis.enabled) return;
     try {
-      this.client = createClient({
-        url: redisUrl,
-        socket: {
-          reconnectStrategy: (retries) => {
-            this.retryCount++;
-            logger.warn(`Redis reconnect attempt ${this.retryCount}`);
-            if (retries > this.maxRetries) {
-              logger.error('Redis max retries exceeded');
-              return new Error('Max retries exceeded');
-            }
-            return Math.min(retries * 100, 2000);
-          }
-        }
-      });
-
-      this.client.on('connect', () => {
-        logger.info('Redis client connected');
-        this.isConnected = true;
-        this.retryCount = 0;
-      });
-
-      this.client.on('error', (err) => {
-        logger.error('Redis client error:', err);
-        this.isConnected = false;
-      });
-
-      this.client.on('end', () => {
-        logger.warn('Redis client connection closed');
-        this.isConnected = false;
-      });
-
+      this.client = createRedisClient();
+      this.client.on('ready', () => logger.info('Redis cache ready'));
+      this.client.on('error', () => logger.warn('Redis unavailable; using memory cache'));
       await this.client.connect();
-    } catch (error) {
-      logger.error('Failed to connect to Redis:', error);
-      this.isConnected = false;
+    } catch {
+      // Connection errors can contain the full URL, including credentials.
+      logger.warn('Redis connection failed; using memory cache');
     }
   }
 
   async disconnect() {
-    if (this.client) {
-      await this.client.quit();
-      this.isConnected = false;
-      logger.info('Redis client disconnected');
-    }
+    if (this.client?.isOpen) await this.client.close();
   }
 
   getClient() {
@@ -66,7 +38,7 @@ class RedisClient {
   }
 
   isReady() {
-    return this.client?.isReady && this.isConnected;
+    return this.client?.isReady === true;
   }
 }
 

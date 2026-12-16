@@ -7,7 +7,7 @@
     "start": "node index.js",
     "dev": "node --watch index.js",
     "test": "node --test",
-    "lint": "echo \"Linting not configured\" && exit 0"
+    "lint": "node scripts/check-syntax.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

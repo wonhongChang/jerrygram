@@ -9,6 +9,8 @@ import { validateText } from '../validation/validators.js';
  * @returns {Promise<number[]>} The embedding vector
  */
 export async function getEmbedding(text) {
+  if (!openai) throw new Error('OpenAI embeddings are not configured');
+
   try {
     validateText(text, 'text', EMBEDDING_CONFIG.maxTokens);
     
@@ -36,7 +38,7 @@ export async function getEmbedding(text) {
     
     return embedding;
   } catch (error) {
-    logger.error('Failed to generate embedding', error);
+    logger.error('Failed to generate embedding');
     throw error;
   }
 }

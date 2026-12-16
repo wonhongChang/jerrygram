@@ -296,21 +296,10 @@ namespace WebApi.Extensions
             app.UseAuthorization();
             app.MapControllers();
 
-            using var scope = app.Services.CreateScope();
-            var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-            context.Database.Migrate();
-
-
-            if (!context.Users.Any(u => u.Email == "jerry@gram.com"))
+            if (app.Configuration.GetValue("Database:ApplyMigrationsOnStartup", app.Environment.IsDevelopment()))
             {
-                var user = new User
-                {
-                    Email = "jerry@gram.com",
-                    Username = "jerry",
-                    PasswordHash = BCrypt.Net.BCrypt.HashPassword("Pa$$w0rd!")
-                };
-                context.Users.Add(user);
-                context.SaveChanges();
+                using var scope = app.Services.CreateScope();
+                scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.Migrate();
             }
 
             return Task.CompletedTask;

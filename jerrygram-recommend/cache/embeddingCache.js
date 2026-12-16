@@ -74,5 +74,5 @@ export const embeddingCache = new EmbeddingCache();
 if (APP_CONFIG.enableCache) {
   setInterval(() => {
     embeddingCache.cleanup();
-  }, 30 * 60 * 1000);
+  }, 30 * 60 * 1000).unref();
 }
